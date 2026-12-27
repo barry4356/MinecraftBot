@@ -1,0 +1,2 @@
+python minecraft_skin_viewer.py
+pause
