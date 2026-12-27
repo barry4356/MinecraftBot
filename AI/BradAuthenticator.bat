@@ -1,0 +1,2 @@
+python BradAuthenticator.py
+pause
