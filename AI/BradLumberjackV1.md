@@ -9,9 +9,13 @@ stores its haul in the nearest chest, and sleeps through the night.
 - **Daytime wandering**
   - Chats a greeting after the first login/spawn and again when leaving bed in the morning.
   - Picks surface-only targets within 200 blocks of spawn/bed, avoiding water and tunnels.
-  - Uses `mineflayer-pathfinder` with digging, pillaring, parkour, doors, water, and gates
-    disabled; wooden doors are opened manually and closed again after passing through.
-    Fence gates are never opened or walked through.
+  - Uses `mineflayer-pathfinder` with digging, pillaring, and parkour disabled, while
+    letting the pathfinder handle wooden doors directly (`canOpenDoors` plus wooden door
+    IDs in its `openable` set, so it opens them through its own `useOne` interactions).
+    Movement planning is patched so open doors are treated as passable and closed doors
+    expose a usable doorway instead of being permanently solid. The bot closes wooden
+    doors behind itself once it has walked clear of them. Fence gates are removed from the
+    openable set, added to the avoid list, and never opened or walked through.
   - Runs away from creepers (sprinting/jumping, staying out of water and away from gates)
     until no creeper is within 18 blocks for a few seconds, then resumes wandering.
   - Escapes back toward daylight/land if it ends up underground or in water.
@@ -44,6 +48,11 @@ stores its haul in the nearest chest, and sleeps through the night.
 - JavaScript helper functions are created once with `globalThis.eval` and return JSON
   strings, keeping Mineflayer objects (pathfinder goals, entity scans, chest/dig/sleep
   promises) on the Node side.
+- Pathfinder door setup patches `Movements.getBlock` for door orientation/open state,
+  wraps `bot.activateBlock` to wait for the door's state change before re-planning, and
+  presents open doors as shape-less to path waypoint processing. Navigation no longer
+  runs a manual open/close door fallback loop, which previously caused the bot to toggle
+  a door forever when pathfinder could not path through it.
 - A small state loop switches between `WANDER`, `RETURN`, `HIDE`, and sleep handling.
   Blocking actions poll abort conditions so creepers, nightfall, storms, darkness, death,
   and disconnects interrupt work promptly.

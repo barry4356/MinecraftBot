@@ -363,14 +363,147 @@ AUGMENT_MOVEMENTS_JS = globalThis.eval("""(function (bot, movements) {
         if (movements.replaceables) movements.replaceables.delete(b.id);
       }
     }
+
+    function isWoodDoorName(name) {
+      if (!name) return false;
+      var n = String(name);
+      if (n.indexOf('iron') >= 0 || n.indexOf('trapdoor') >= 0) return false;
+      return /(^|_)door$/.test(n);
+    }
+    function doorProps(block) {
+      try {
+        if (typeof block.getProperties === 'function') return block.getProperties() || {};
+        return block._properties || {};
+      } catch (e) { return {}; }
+    }
+    function isDoorOpen(block) {
+      var p = doorProps(block);
+      var v = p.open;
+      return v === true || v === 'true' || v === 1;
+    }
+    function isDoorUpper(block) {
+      var p = doorProps(block);
+      var v = p.half;
+      if (v !== undefined && v !== null) {
+        var s = String(v).toLowerCase();
+        return s === 'upper' || s === 'top' || s === '1';
+      }
+      if (block.metadata !== undefined && block.metadata !== null) {
+        return (Number(block.metadata) & 8) !== 0;
+      }
+      return false;
+    }
+
+    // Fence gates are always avoided and never opened, even though the
+    // pathfinder's canOpenDoors flag would otherwise open them.
+    movements.openable.clear();
+    var doorIds = new Set();
     for (var j = 0; j < reg.blocksArray.length; j++) {
       var blk = reg.blocksArray[j];
       var n = String(blk.name || '');
       if (n.includes('gate')) {
         movements.blocksToAvoid.add(blk.id);
+        movements.blocksCantBreak.add(blk.id);
+      }
+      if (isWoodDoorName(n)) {
+        movements.openable.add(blk.id);
+        doorIds.add(blk.id);
       }
     }
-    return JSON.stringify({ ok: true, avoidCount: movements.blocksToAvoid.size });
+    var doorCount = doorIds.size;
+    movements.canOpenDoors = true;
+    // Pathfinder's useOne door/gate action leaves internal placement state
+    // behind; with no scaffolding blocks it cleanly re-plans after opening.
+    if (movements.scafoldingBlocks) movements.scafoldingBlocks = [];
+
+    // Minecraft data reports doors with boundingBox 'block' for every state,
+    // so pathfinder treats even a physically open door as solid. Correct that:
+    // open doors are passable, and closed doors let the lower half trigger
+    // pathfinder's built-in useOne interaction while the upper half does not
+    // block the head space.
+    // Also expose open doors as shape-less to postProcessPath so its waypoint
+    // is placed at the centre of the doorway floor rather than on top of the
+    // swung-open leaf.
+    var origBlockAt = bot.__lumberjackOrigBlockAt || bot.blockAt.bind(bot);
+    if (!bot.__lumberjackBlockAtPatched) {
+      bot.__lumberjackOrigBlockAt = origBlockAt;
+      bot.blockAt = function (pos, useExtraInfo) {
+        var b = origBlockAt(pos, useExtraInfo);
+        if (b && doorIds.has(b.type) && isDoorOpen(b)) {
+          b.shapes = [];
+          b.boundingBox = 'empty';
+        }
+        return b;
+      };
+      bot.__lumberjackBlockAtPatched = true;
+    }
+
+    var origGetBlock = movements.getBlock.bind(movements);
+    movements.getBlock = function (pos, dx, dy, dz) {
+      var block = origGetBlock(pos, dx, dy, dz);
+      if (block && doorIds.has(block.type)) {
+        var open = isDoorOpen(block);
+        var noShapes = block.shapes && block.shapes.length === 0;
+        if (open || noShapes) {
+          block.safe = true;
+          block.physical = false;
+        } else if (isDoorUpper(block)) {
+          block.safe = true;
+          block.physical = false;
+        } else {
+          block.safe = false;
+          block.physical = true;
+        }
+      }
+      return block;
+    };
+
+    // useOne interactions should not consume (or go negative on) the
+    // pathfinder's scaffolding budget.
+    var origMoveForward = movements.getMoveForward;
+    movements.getMoveForward = function (node, dir, neighbors) {
+      var before = neighbors.length;
+      origMoveForward.call(this, node, dir, neighbors);
+      for (var k = before; k < neighbors.length; k++) {
+        var mv = neighbors[k];
+        if (mv && mv.toPlace && mv.toPlace.length > 0) {
+          var onlyUse = true;
+          for (var q = 0; q < mv.toPlace.length; q++) {
+            if (!mv.toPlace[q] || !mv.toPlace[q].useOne) { onlyUse = false; break; }
+          }
+          if (onlyUse) mv.remainingBlocks = node.remainingBlocks;
+        }
+      }
+    };
+
+    // Make pathfinder's activateBlock wait for the server's door state change
+    // so it cannot re-plan against a stale closed door and toggle it closed.
+    if (!bot.__lumberjackDoorPatched) {
+      var origActivate = bot.activateBlock.bind(bot);
+      bot.activateBlock = async function (block, direction, cursorPos) {
+        if (!block || !doorIds.has(block.type)) {
+          return await origActivate(block, direction, cursorPos);
+        }
+        var before = isDoorOpen(block);
+        await origActivate(block, direction, cursorPos);
+        var start = Date.now();
+        while (Date.now() - start < 1500) {
+          var cur = null;
+          try { cur = origBlockAt(block.position); } catch (e) {}
+          if (cur && doorIds.has(cur.type) && isDoorOpen(cur) !== before) return;
+          await new Promise(function (resolve) { setTimeout(resolve, 35); });
+        }
+      };
+      bot.__lumberjackDoorPatched = true;
+    }
+
+    return JSON.stringify({
+      ok: true,
+      avoidCount: movements.blocksToAvoid.size,
+      doorCount: doorCount,
+      openableCount: movements.openable.size,
+      canOpenDoors: movements.canOpenDoors
+    });
   } catch (err) {
     return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
   }
@@ -737,6 +870,7 @@ class BotContext:
         self.saplings_planted = 0
         self.creeper_encounters = 0
         self.last_scan_time = 0.0
+        self.door_last_scan = 0.0
 
 
 def read_env(ctx):
@@ -834,7 +968,7 @@ def setup_pathfinder(ctx):
         movements.allowParkour = False
         movements.allowFreeMotion = False
         movements.allowSprinting = True
-        movements.canOpenDoors = False
+        movements.canOpenDoors = True
         try:
             movements.maxDropDown = 3
         except Exception:
@@ -854,10 +988,13 @@ def setup_pathfinder(ctx):
             bot.pathfinder.tickTimeout = 40
         except Exception:
             pass
+        if not augment.get('ok'):
+            ctx.logger.log(f'[pathfinder] movement patch error: {augment.get("error")}')
         ctx.logger.log(
             f'[pathfinder] configured canDig=False towers=False parkour=False '
-            f'canOpenDoors=False maxDropDown=3 avoidCount={augment.get("avoidCount")} '
-            f'augment_ok={augment.get("ok")}'
+            f'canOpenDoors=True (pathfinder-managed wooden doors) maxDropDown=3 '
+            f'doors={augment.get("doorCount")} openable={augment.get("openableCount")} '
+            f'avoidCount={augment.get("avoidCount")} augment_ok={augment.get("ok")}'
         )
     except Exception as exc:
         ctx.logger.log(f'[pathfinder] setup FAILED: {js_error_message(exc)}')
@@ -931,7 +1068,7 @@ def toggle_door(ctx, coord, want_open):
                 ctx.logger.log(
                     f'[door] activate {key} attempt {attempt} dy={dy} failed: {res.get("error")}'
                 )
-            time.sleep(0.55)
+            time.sleep(0.15)
             state = door_open_state(ctx, key)
             if state == want_open:
                 ctx.logger.log(f'[door] {cur_name(ctx, key)} {key} now {"open" if want_open else "closed"}')
@@ -957,50 +1094,46 @@ def list_doors(ctx, max_distance=28.0):
     return list(unique.keys())
 
 
-def ensure_door_open(ctx, coord):
-    key = normalize_door_coord(ctx, coord[0], coord[1], coord[2])
-    state = door_open_state(ctx, key)
-    if state is None:
-        return False
-    if state:
-        ctx.opened_doors[key] = time.time()
-        return True
-    if toggle_door(ctx, key, True):
-        ctx.opened_doors[key] = time.time()
-        return True
-    return False
-
-
 def close_opened_doors(ctx, force=False):
-    if not ctx.opened_doors:
-        return
-    pos = bot_pos(ctx.bot)
+    """Close wooden doors the bot has walked past (only closing; pathfinder
+    itself performs all opening via canOpenDoors/useOne)."""
+    bot = ctx.bot
+    pos = bot_pos(bot)
     if pos is None:
         return
     now = time.time()
-    for key in list(ctx.opened_doors.keys()):
+    if not force and now - ctx.door_last_scan < 0.5:
+        return
+    ctx.door_last_scan = now
+    try:
+        doors = list_doors(ctx, 6.0)
+    except Exception:
+        return
+    bx, by, bz = int(math.floor(pos[0])), int(math.floor(pos[1])), int(math.floor(pos[2]))
+    for key in doors:
         state = door_open_state(ctx, key)
-        if state is None or state is False:
+        if not state:
             ctx.opened_doors.pop(key, None)
             ctx.door_last_try.pop(key, None)
+            continue
+        # If the bot is physically standing in the doorway, do not shut it.
+        if bx == key[0] and bz == key[2] and by in (key[1], key[1] + 1):
             continue
         door_center = (key[0] + 0.5, key[1] + 0.5, key[2] + 0.5)
         reach_d = dist3d((pos[0], pos[1] + 1.4, pos[2]), door_center)
         if reach_d > 4.1:
-            # Too far to interact; the server would reject the click. Keep it
-            # tracked so we can close it once we are near again.
             continue
+        d = math.hypot(pos[0] - door_center[0], pos[2] - door_center[2])
         if not force:
-            d = math.hypot(pos[0] - door_center[0], pos[2] - door_center[2])
             if d <= 2.4:
                 continue
             if now - ctx.door_last_try.get(key, 0.0) < 1.0:
                 continue
-            # If the bot is physically standing in the doorway, do not shut it.
-            bx, by, bz = int(math.floor(pos[0])), int(math.floor(pos[1])), int(math.floor(pos[2]))
-            if bx == key[0] and bz == key[2] and by in (key[1], key[1] + 1):
-                continue
+        ctx.opened_doors[key] = ctx.opened_doors.get(key, now)
         ctx.door_last_try[key] = now
+        ctx.logger.log(
+            f'[door] closing behind {cur_name(ctx, key)} {key} d={d:.1f} force={force}'
+        )
         if toggle_door(ctx, key, False):
             ctx.opened_doors.pop(key, None)
             ctx.door_last_try.pop(key, None)
@@ -1039,7 +1172,6 @@ def navigate_to(
         f'[nav:{label}] start target=({gx:.1f},{gy:.1f},{gz:.1f}) range={goal_range} '
         f'from={fmt_pos(bot_pos(bot))} timeout={timeout}s xz_only={xz_only}'
     )
-    attempted_doors = set()
     last_progress = time.time()
     last_check_pos = bot_pos(bot)
     reached = False
@@ -1083,87 +1215,17 @@ def navigate_to(
         status = ctx.path_status
         status_age = time.time() - ctx.path_status_time
         if status in ('noPath', 'timeout') and status_age > 1.0:
-            if not allow_doors:
-                ctx.logger.log(
-                    f'[nav:{label}] pathfinder status={status} at {fmt_pos(pos)} d={d:.1f}'
-                )
-                stop_pathfinder_raw(bot)
-                if close_doors:
-                    close_opened_doors(ctx, force=True)
-                return ('failed', status)
+            # Wooden doors are opened by pathfinder itself (canOpenDoors +
+            # useOne) and patched as passable in movement planning. If it
+            # still cannot find a path, retrying a lone door is pointless.
             ctx.logger.log(
-                f'[nav:{label}] status={status}; trying door fallback near target '
-                f'from {fmt_pos(pos)} d={d:.1f}'
+                f'[nav:{label}] pathfinder status={status} at {fmt_pos(pos)} d={d:.1f} '
+                f'(doors pathfinder-managed); aborting'
             )
             stop_pathfinder_raw(bot)
-            doors = list_doors(ctx, 32.0)
-            if not doors:
-                ctx.logger.log(f'[nav:{label}] no doors found within 32 blocks')
-                if close_doors:
-                    close_opened_doors(ctx, force=True)
-                return ('failed', status)
-            doors.sort(key=lambda c: (
-                dist2d(c[0] + 0.5, c[2] + 0.5, gx, gz) + 0.35 * dist2d(c[0] + 0.5, c[2] + 0.5, pos[0], pos[2])
-            ))
-            opened_any = False
-            for door in doors[:4]:
-                key = normalize_door_coord(ctx, door[0], door[1], door[2])
-                if key in attempted_doors:
-                    continue
-                attempted_doors.add(key)
-                ctx.logger.log(f'[nav:{label}] door fallback candidate {key} {cur_name(ctx, key)}')
-                stop_pathfinder_raw(bot)
-                gw = GoalNear(float(key[0]), float(key[1]), float(key[2]), 2.3)
-                if not set_nav_goal(ctx, gw):
-                    continue
-                approach_start = time.time()
-                approach_ok = False
-                while time.time() - approach_start < 9.0:
-                    if ctx.disconnected or ctx.dead:
-                        break
-                    if abort_check is not None:
-                        try:
-                            r = abort_check()
-                        except Exception:
-                            r = None
-                        if r:
-                            stop_pathfinder_raw(bot)
-                            if close_doors:
-                                close_opened_doors(ctx, force=False)
-                            return ('interrupted', r)
-                    p2 = bot_pos(bot)
-                    if p2 is None:
-                        time.sleep(NAV_TICK)
-                        continue
-                    if dist3d(p2, (key[0] + 0.5, key[1], key[2] + 0.5)) <= 4.2:
-                        approach_ok = True
-                        break
-                    if ctx.path_status in ('noPath', 'timeout') and time.time() - ctx.path_status_time > 0.9:
-                        break
-                    time.sleep(NAV_TICK)
-                stop_pathfinder_raw(bot)
-                if not approach_ok:
-                    ctx.logger.log(
-                        f'[nav:{label}] could not approach door {key} at {fmt_pos(bot_pos(bot))}'
-                    )
-                    continue
-                if ensure_door_open(ctx, key):
-                    ctx.logger.log(f'[nav:{label}] opened/ensured door {key}; retrying target')
-                    opened_any = True
-                    break
-                ctx.logger.log(f'[nav:{label}] failed opening door {key}')
-            if not opened_any:
-                if close_doors:
-                    close_opened_doors(ctx, force=True)
-                return ('failed', f'door_fallback_failed:{status}')
-            # Retry the original goal through the opened door.
-            goal2 = (GoalNearXZ(float(gx), float(gz), float(goal_range))
-                     if xz_only else GoalNear(float(gx), float(gy), float(gz), float(goal_range)))
-            if not set_nav_goal(ctx, goal2):
-                return ('failed', 'goal_error_retry')
-            last_progress = time.time()
-            last_check_pos = bot_pos(bot)
-            continue
+            if close_doors:
+                close_opened_doors(ctx, force=True)
+            return ('failed', status)
         if time.time() - last_progress > 7.0:
             ctx.logger.log(
                 f'[nav:{label}] no progress for 7s at {fmt_pos(pos)} d={d:.1f} '
