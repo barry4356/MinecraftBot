@@ -1,0 +1,27 @@
+During Daytime:
+* Wander area
+	- put into chat when you first log in, and when you leave your bed in the morning
+    - walk through doors, closing behind you
+	- never walk through gates
+	- run away from creepers, running away from spawn location until they lose agro, then return to wandering
+	- don't go into tunnels, stay out in daylight when possible
+	- stay within 200 blocks of bed/spawn point
+	- don't go into water
+	- cut down any trees found
+	- pick up any wood blocks or saplings
+	- immediately replant any saplings somewhere they will grow
+
+30 seconds before nightfall, or during a thunderstorm:
+* Return
+    - put into chat that you're done working for the day
+	- walk to spawn location
+	- store everything in nearest chest
+	- put into chat the items and quantities currently in the chest
+	- go to bed approximately at spawn location
+	- sleep through the night
+	
+If light level is too low outside to prevent zombies, but sleep isn't permitted (eg. rainy weather)
+* Hide
+    - go to spawn location and wait for better weather outside, or the ability to sleep
+	
+Create a Logfile in Logs/ "BradLumberjackV1.txt" that includes any information about actions/results that can be used to futher improve future behaviors

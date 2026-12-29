@@ -1,0 +1,2985 @@
+"""BradLumberjackV1: daytime lumberjack/wanderer bot.
+
+Spec: AI/BradLumberjackV1.txt
+Logs: AI/Logs/BradLumberjackV1.txt (append-only)
+"""
+
+import datetime
+import json
+import math
+import os
+import random
+import threading
+import time
+import traceback
+
+from javascript import require, On, globalThis
+
+mineflayer = require('mineflayer')
+pathfinder = require('mineflayer-pathfinder')
+Vec3Module = require('vec3')
+Vec3 = Vec3Module.Vec3
+
+Movements = pathfinder.Movements
+GoalNear = pathfinder.goals.GoalNear
+GoalNearXZ = pathfinder.goals.GoalNearXZ
+
+HOST = 'localhost'
+PORT = 25565
+USERNAME = 'dunhambrad7@gmail.com'
+AUTH = 'microsoft'
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROFILES_FOLDER = os.path.join(BASE_DIR, 'auth-cache')
+LOG_DIR = os.path.join(BASE_DIR, 'Logs')
+LOG_PATH = os.path.join(LOG_DIR, 'BradLumberjackV1.txt')
+
+# ---------------------------------------------------------------------------
+# Tunables
+# ---------------------------------------------------------------------------
+HOME_LIMIT = 198.0             # hard stay-within radius from bed/spawn
+WANDER_RADIUS = 170.0          # target radius for daytime wandering
+MIN_TARGET_DISTANCE = 8.0
+ARRIVE_DISTANCE = 2.5
+MAX_TARGET_AGE = 22.0
+LOOP_INTERVAL = 0.2
+NAV_TICK = 0.15
+
+TREE_SEARCH_RADIUS = 30.0
+LEAF_SEARCH_PAD = 4
+MAX_LOGS_PER_TREE = 120
+MAX_LEAVES_PER_TREE = 36
+DROP_COLLECT_RADIUS = 14.0
+FAILED_TREE_COOLDOWN = 120.0
+
+CREEPER_DETECT_RADIUS = 14.0
+CREEPER_LOST_DISTANCE = 18.0
+CREEPER_LOST_CONFIRM = 2.5
+
+# Minecraft day cycle: 0 sunrise, 6000 noon, 12000 sunset, 13000 night.
+NIGHTFALL_TICK = 12000
+RETURN_LEAD_TICKS = 600        # 30 real seconds at 20 ticks/sec
+RETURN_TICK = NIGHTFALL_TICK - RETURN_LEAD_TICKS
+SLEEP_START_TICK = 12541       # matches mineflayer bed.js
+SLEEP_END_TICK = 23458
+DAWN_START_TICK = 23000
+LIGHT_SAFE_THRESHOLD = 8       # below this, zombies can be a problem
+
+MAX_SESSIONS = 3
+RECONNECT_DELAY = 5.0
+
+WOOD_ITEM_HINTS = ('_log', '_wood', '_planks', '_stem', '_hyphae', 'log', 'planks')
+SAPLING_ITEM_HINTS = ('_sapling', 'sapling', 'propagule', 'azalea')
+
+
+class MissionLogger:
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except Exception as exc:
+            print(f'Could not create log directory: {exc}', flush=True)
+
+    def log(self, message):
+        stamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        line = f'[{stamp}] {message}'
+        with self._lock:
+            try:
+                with open(self.path, 'a', encoding='utf-8') as handle:
+                    handle.write(line + '\n')
+            except Exception as exc:
+                try:
+                    print(f'LOG WRITE ERROR: {exc}', flush=True)
+                except Exception:
+                    pass
+            try:
+                print(line, flush=True)
+            except Exception:
+                try:
+                    print(line.encode('ascii', 'replace').decode('ascii'), flush=True)
+                except Exception:
+                    pass
+
+    def section(self, title):
+        self.log('=' * 72)
+        self.log(title)
+        self.log('=' * 72)
+
+
+# ---------------------------------------------------------------------------
+# JavaScript bridge helpers (mineflayer objects stay on the JS side)
+# ---------------------------------------------------------------------------
+FIND_BLOCKS_JS = globalThis.eval("""(function (bot, kind, maxDistance, count) {
+  try {
+    function matches(n) {
+      n = String(n || '');
+      if (kind === 'logs') return /_log$/.test(n) || /_wood$/.test(n) || /_stem$/.test(n) || /_hyphae$/.test(n) || n === 'mangrove_roots';
+      if (kind === 'leaves') return n === 'leaves' || /_leaves$/.test(n);
+      if (kind === 'beds') return n === 'bed' || /_bed$/.test(n);
+      if (kind === 'chests') return n === 'chest' || n === 'trapped_chest' || n === 'barrel';
+      if (kind === 'doors') return (n === 'door' || /_door$/.test(n)) && !n.includes('trapdoor') && !n.includes('iron');
+      if (kind === 'gates') return n.includes('gate');
+      return false;
+    }
+    var found = bot.findBlocks({
+      matching: function (block) { return !!block && matches(block.name); },
+      maxDistance: maxDistance,
+      count: count
+    });
+    return JSON.stringify(found.map(function (p) {
+      return [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)];
+    }));
+  } catch (err) {
+    return JSON.stringify({ error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+SURFACE_AT_JS = globalThis.eval("""(function (bot, Vec3, bx, bz) {
+  try {
+    var x = Math.floor(bx), z = Math.floor(bz);
+    var maxY = (bot.game && bot.game.height ? bot.game.height : 320) - 1;
+    var sawBlock = false;
+    var waterAbove = false;
+    for (var y = maxY; y >= -64; y--) {
+      var b = bot.blockAt(new Vec3(x, y, z));
+      if (!b) continue;
+      var n = String(b.name || '');
+      if (n === 'air' || n === 'cave_air' || n === 'void_air') continue;
+      sawBlock = true;
+      if (n === 'water' || n === 'bubble_column' || n === 'kelp' || n === 'kelp_plant' || n === 'seagrass' || n === 'tall_seagrass') {
+        waterAbove = true;
+        continue;
+      }
+      if (/_leaves$/.test(n) || n === 'leaves' || /_log$/.test(n) || /_wood$/.test(n) || /_stem$/.test(n) || /_hyphae$/.test(n)) continue;
+      // Skip player-built roofs/floors so being inside a house is not treated
+      // as being underground in a tunnel.
+      if (/(_planks$|bricks?$|_stairs$|_slab$|glass|cobblestone|terracotta|concrete|wool|_door$|trapdoor|fence|_gate$|_bed$|_wall$)/.test(n) ||
+          n === 'crafting_table' || n === 'furnace' || n === 'blast_furnace' || n === 'smoker' ||
+          n === 'chest' || n === 'trapped_chest' || n === 'barrel' || n === 'bookshelf' || n === 'iron_bars') continue;
+      if (n === 'short_grass' || n === 'tall_grass' || n === 'grass' || n === 'fern' || n === 'large_fern' ||
+          n === 'dead_bush' || n === 'dandelion' || n === 'poppy' || n === 'snow' || n === 'vine' ||
+          n === 'torch' || n === 'wall_torch' || n === 'redstone_wire' || n.endsWith('_sign') || n.endsWith('_button') || n.endsWith('_pressure_plate')) continue;
+      if (b.boundingBox === 'empty') continue;
+      if (waterAbove) return JSON.stringify({ ok: false, water: true });
+      return JSON.stringify({ ok: true, x: x, y: y, z: z, name: n, above: String((bot.blockAt(new Vec3(x, y + 1, z)) || {}).name || ''), above2: String((bot.blockAt(new Vec3(x, y + 2, z)) || {}).name || '') });
+    }
+    return JSON.stringify({ ok: false, unloaded: !sawBlock });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+CREEPERS_JS = globalThis.eval("""(function (bot) {
+  try {
+    var out = [];
+    for (var k in bot.entities) {
+      var e = bot.entities[k];
+      if (!e || !e.position) continue;
+      var n = String(e.name || '');
+      if (n === 'creeper' || n.indexOf('creeper') >= 0) {
+        out.push({ id: e.id, name: n, x: e.position.x, y: e.position.y, z: e.position.z });
+      }
+    }
+    return JSON.stringify(out);
+  } catch (err) {
+    return JSON.stringify({ error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+ITEM_DROPS_JS = globalThis.eval("""(function (bot) {
+  try {
+    var out = [];
+    for (var k in bot.entities) {
+      var e = bot.entities[k];
+      if (!e || !e.position) continue;
+      var n = String(e.name || '').toLowerCase();
+      if (n === 'item' || n === 'item_stack' || n === 'item_entity') {
+        out.push({ id: e.id, x: e.position.x, y: e.position.y, z: e.position.z });
+      }
+    }
+    return JSON.stringify(out);
+  } catch (err) {
+    return JSON.stringify({ error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+TREE_PARTS_JS = globalThis.eval("""(function (bot, Vec3, sx, sy, sz) {
+  try {
+    function isLog(n) {
+      n = String(n || '');
+      return n === 'mangrove_roots' || /_log$/.test(n) || /_wood$/.test(n) || /_stem$/.test(n) || /_hyphae$/.test(n);
+    }
+    function isLeaf(n) { n = String(n || ''); return n === 'leaves' || /_leaves$/.test(n); }
+    function key(p) { return p[0] + ',' + p[1] + ',' + p[2]; }
+    var start = bot.blockAt(new Vec3(sx, sy, sz));
+    if (!start || !isLog(start.name)) return JSON.stringify({ ok: false, error: 'not a log block' });
+    var dirs = [];
+    for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) for (var dz = -1; dz <= 1; dz++) if (dx || dy || dz) dirs.push([dx, dy, dz]);
+    var faceDirs = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]];
+    var q = [[Math.floor(sx), Math.floor(sy), Math.floor(sz)]];
+    var seen = {};
+    var logs = [];
+    while (q.length && logs.length < 120) {
+      var p = q.shift();
+      var k = key(p);
+      if (seen[k]) continue;
+      seen[k] = true;
+      var b = bot.blockAt(new Vec3(p[0], p[1], p[2]));
+      if (!b || !isLog(b.name)) continue;
+      logs.push(p);
+      for (var i = 0; i < faceDirs.length; i++) {
+        var d = faceDirs[i];
+        q.push([p[0] + d[0], p[1] + d[1], p[2] + d[2]]);
+      }
+      // diagonal branches (some large-oak shapes)
+      for (var j = 0; j < dirs.length; j++) {
+        var dd = dirs[j];
+        if (Math.abs(dd[0]) + Math.abs(dd[1]) + Math.abs(dd[2]) === 2) {
+          var bb = bot.blockAt(new Vec3(p[0] + dd[0], p[1] + dd[1], p[2] + dd[2]));
+          if (bb && isLog(bb.name)) q.push([p[0] + dd[0], p[1] + dd[1], p[2] + dd[2]]);
+        }
+      }
+    }
+    if (!logs.length) return JSON.stringify({ ok: false, error: 'no logs connected' });
+    var minX = logs[0][0], maxX = logs[0][0], minY = logs[0][1], maxY = logs[0][1], minZ = logs[0][2], maxZ = logs[0][2];
+    for (var li = 0; li < logs.length; li++) {
+      var l = logs[li];
+      minX = Math.min(minX, l[0]); maxX = Math.max(maxX, l[0]);
+      minY = Math.min(minY, l[1]); maxY = Math.max(maxY, l[1]);
+      minZ = Math.min(minZ, l[2]); maxZ = Math.max(maxZ, l[2]);
+    }
+    var pad = 4;
+    var leaves = [];
+    var maxLeaves = 160;
+    outer:
+    for (var yy = maxY + 6; yy >= minY - 1; yy--) {
+      for (var xx = minX - pad; xx <= maxX + pad; xx++) {
+        for (var zz = minZ - pad; zz <= maxZ + pad; zz++) {
+          var lb = bot.blockAt(new Vec3(xx, yy, zz));
+          if (lb && isLeaf(lb.name)) {
+            leaves.push([xx, yy, zz]);
+            if (leaves.length >= maxLeaves) break outer;
+          }
+        }
+      }
+    }
+    return JSON.stringify({ ok: true, logs: logs, leaves: leaves });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+FIND_PLANT_SPOTS_JS = globalThis.eval("""(function (bot, Vec3, maxDistance, count) {
+  try {
+    var groundNames = {
+      grass_block: 1, dirt: 1, coarse_dirt: 1, podzol: 1, rooted_dirt: 1,
+      moss_block: 1, mud: 1, mycelium: 1
+    };
+    var badStand = { water: 1, lava: 1, fire: 1, soul_fire: 1 };
+    var found = bot.findBlocks({
+      matching: function (block) { return !!block && !!groundNames[String(block.name)]; },
+      maxDistance: maxDistance,
+      count: 600
+    });
+    function airLike(b) {
+      if (!b) return false;
+      var n = String(b.name || '');
+      if (n === 'air' || n === 'cave_air' || n === 'void_air') return true;
+      if (n === 'short_grass' || n === 'grass' || n === 'tall_grass' || n === 'fern' || n === 'large_fern' || n === 'snow') return true;
+      return false;
+    }
+    function solidGround(b) {
+      if (!b) return false;
+      var n = String(b.name || '');
+      if (badStand[n] || n.includes('water') || n.includes('lava')) return false;
+      if (n.includes('gate') || n.endsWith('_door') || n.endsWith('_sign') || n.endsWith('_button')) return false;
+      return b.boundingBox === 'block';
+    }
+    var bp = bot.entity.position;
+    var dirs = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+    var spots = [];
+    for (var i = 0; i < found.length && spots.length < count; i++) {
+      var p = found[i];
+      var x = Math.floor(p.x), y = Math.floor(p.y), z = Math.floor(p.z);
+      var ground = bot.blockAt(new Vec3(x, y, z));
+      if (!ground || !groundNames[String(ground.name)]) continue;
+      var okAir = true;
+      for (var h = 1; h <= 5; h++) {
+        if (!airLike(bot.blockAt(new Vec3(x, y + h, z)))) { okAir = false; break; }
+      }
+      if (!okAir) continue;
+      // Reject dark caves/overhangs where a sapling would not grow.
+      var ab = bot.blockAt(new Vec3(x, y + 1, z));
+      var sky = Number(ab && ab.skyLight);
+      var blk = Number(ab && ab.light);
+      if (isFinite(sky) || isFinite(blk)) {
+        var lv = Math.max(isFinite(sky) ? sky : 0, isFinite(blk) ? blk : 0);
+        if (lv < 9) continue;
+      }
+      var bestStand = null;
+      var bestD2 = 1e9;
+      for (var di = 0; di < dirs.length; di++) {
+        var dx = dirs[di][0], dz = dirs[di][1];
+        var sx = x + dx, sz = z + dz;
+        var sy = null;
+        for (var cy = y - 1; cy <= y + 1; cy++) {
+          var sb = bot.blockAt(new Vec3(sx, cy, sz));
+          if (!solidGround(sb)) continue;
+          if (!airLike(bot.blockAt(new Vec3(sx, cy + 1, sz)))) continue;
+          if (!airLike(bot.blockAt(new Vec3(sx, cy + 2, sz)))) continue;
+          sy = cy + 1;
+          break;
+        }
+        if (sy === null) continue;
+        var d2 = Math.pow(sx + 0.5 - bp.x, 2) + Math.pow(sz + 0.5 - bp.z, 2);
+        if (d2 < bestD2) { bestD2 = d2; bestStand = [sx, sy, sz]; }
+      }
+      if (!bestStand) continue;
+      spots.push({ x: x, y: y, z: z, ground: String(ground.name), stand: bestStand });
+    }
+    spots.sort(function (a, b) {
+      var da = Math.pow(a.x - bp.x, 2) + Math.pow(a.z - bp.z, 2);
+      var db = Math.pow(b.x - bp.x, 2) + Math.pow(b.z - bp.z, 2);
+      return da - db;
+    });
+    return JSON.stringify(spots);
+  } catch (err) {
+    return JSON.stringify({ error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+AUGMENT_MOVEMENTS_JS = globalThis.eval("""(function (bot, movements) {
+  try {
+    var reg = bot.registry;
+    var avoidNames = ['water','lava','bubble_column','kelp','kelp_plant','seagrass','tall_seagrass',
+      'fire','soul_fire','cobweb','web','sweet_berry_bush','powder_snow','cactus','magma_block',
+      'wither_rose','campfire','soul_campfire','lava_cauldron'];
+    for (var i = 0; i < avoidNames.length; i++) {
+      var b = reg.blocksByName[avoidNames[i]];
+      if (b) {
+        movements.blocksToAvoid.add(b.id);
+        movements.blocksCantBreak.add(b.id);
+        if (movements.replaceables) movements.replaceables.delete(b.id);
+      }
+    }
+    for (var j = 0; j < reg.blocksArray.length; j++) {
+      var blk = reg.blocksArray[j];
+      var n = String(blk.name || '');
+      if (n.includes('gate')) {
+        movements.blocksToAvoid.add(blk.id);
+      }
+    }
+    return JSON.stringify({ ok: true, avoidCount: movements.blocksToAvoid.size });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+DIG_JS = globalThis.eval("""(async function (bot, Vec3, x, y, z, maxMs) {
+  var block = null;
+  try {
+    block = bot.blockAt(new Vec3(x, y, z));
+    if (!block) return JSON.stringify({ ok: false, error: 'block missing' });
+    var beforeName = String(block.name);
+    if (beforeName === 'air' || beforeName === 'cave_air' || beforeName === 'void_air') return JSON.stringify({ ok: false, gone: true, name: beforeName });
+    var cx = x + 0.5, cy = y + 0.5, cz = z + 0.5;
+    var work = (async function () {
+      await bot.lookAt(new Vec3(cx, cy, cz), true);
+      await bot.dig(block);
+    })();
+    var timeout = new Promise(function (_, reject) { setTimeout(function () { reject(new Error('dig timeout')); }, maxMs); });
+    await Promise.race([work, timeout]);
+    await new Promise(function (resolve) { setTimeout(resolve, 120); });
+    var after = bot.blockAt(new Vec3(x, y, z));
+    return JSON.stringify({ ok: true, before: beforeName, after: after ? String(after.name) : 'missing' });
+  } catch (err) {
+    try { if (typeof bot.stopDigging === 'function') bot.stopDigging(); } catch (e2) {}
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err), name: block ? String(block.name) : 'missing' });
+  }
+})""")
+
+ACTIVATE_BLOCK_JS = globalThis.eval("""(async function (bot, Vec3, x, y, z) {
+  try {
+    var block = bot.blockAt(new Vec3(x, y, z));
+    if (!block) return JSON.stringify({ ok: false, error: 'block missing' });
+    await bot.activateBlock(block, new Vec3(0, 0, -1));
+    return JSON.stringify({ ok: true, name: String(block.name) });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+EQUIP_JS = globalThis.eval("""(async function (bot, nameOrSuffix) {
+  try {
+    var items = bot.inventory.items();
+    var picked = null;
+    var wantEnd = nameOrSuffix.startsWith('*');
+    var needle = wantEnd ? nameOrSuffix.slice(1) : nameOrSuffix;
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (!it) continue;
+      var n = String(it.name || '');
+      if (wantEnd ? n.endsWith(needle) : n === needle) { picked = it; break; }
+    }
+    if (!picked) return JSON.stringify({ ok: false, error: 'not in inventory: ' + nameOrSuffix });
+    await bot.equip(picked, 'hand');
+    return JSON.stringify({ ok: true, name: String(picked.name), count: picked.count });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+PLACE_SAPLING_JS = globalThis.eval("""(async function (bot, Vec3, gx, gy, gz, itemName) {
+  try {
+    var ground = bot.blockAt(new Vec3(gx, gy, gz));
+    if (!ground) return JSON.stringify({ ok: false, error: 'ground missing' });
+    var item = null;
+    var items = bot.inventory.items();
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && String(items[i].name) === String(itemName)) { item = items[i]; break; }
+    }
+    if (!item) return JSON.stringify({ ok: false, error: 'sapling missing from inventory' });
+    await bot.equip(item, 'hand');
+    await bot.lookAt(new Vec3(gx + 0.5, gy + 1.0, gz + 0.5), true);
+    await bot.placeBlock(ground, new Vec3(0, 1, 0));
+    await new Promise(function (resolve) { setTimeout(resolve, 160); });
+    var placed = bot.blockAt(new Vec3(gx, gy + 1, gz));
+    return JSON.stringify({ ok: true, placed: placed ? String(placed.name) : 'missing' });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+SLEEP_JS = globalThis.eval("""(async function (bot, Vec3, x, y, z) {
+  try {
+    var bed = bot.blockAt(new Vec3(x, y, z));
+    if (!bed) return JSON.stringify({ ok: false, error: 'bed block missing' });
+    await bot.sleep(bed);
+    return JSON.stringify({ ok: true, isSleeping: !!bot.isSleeping, bed: String(bed.name) });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+WAKE_JS = globalThis.eval("""(async function (bot) {
+  try {
+    await bot.wake();
+    return JSON.stringify({ ok: true });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+})""")
+
+CHEST_DEPOSIT_JS = globalThis.eval("""(async function (bot, Vec3, x, y, z) {
+  var container = null;
+  try {
+    var block = bot.blockAt(new Vec3(x, y, z));
+    if (!block) return JSON.stringify({ ok: false, error: 'chest block missing' });
+    container = await bot.openContainer(block);
+    var deposited = [];
+    var errors = [];
+    for (var pass = 0; pass < 4; pass++) {
+      var items = bot.inventory.items();
+      if (!items.length) break;
+      var moved = false;
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        if (!item) continue;
+        try {
+          await container.deposit(item.type, null, item.count, item.nbt);
+          deposited.push({ name: String(item.name), count: item.count });
+          moved = true;
+        } catch (err) {
+          errors.push({ name: String(item.name), error: String(err && err.message ? err.message : err) });
+        }
+      }
+      if (!moved) break;
+    }
+    await new Promise(function (resolve) { setTimeout(resolve, 180); });
+    var chestItems = container.containerItems().map(function (it) {
+      return { name: String(it.name), count: it.count };
+    });
+    var remaining = bot.inventory.items().map(function (it) {
+      return { name: String(it.name), count: it.count };
+    });
+    return JSON.stringify({ ok: true, deposited: deposited, errors: errors, chestItems: chestItems, remaining: remaining });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+  } finally {
+    try { if (container) container.close(); } catch (e2) {}
+  }
+})""")
+
+
+# ---------------------------------------------------------------------------
+# Small Python helpers
+# ---------------------------------------------------------------------------
+def get_pos(entity):
+    try:
+        p = entity.position
+        return float(p.x), float(p.y), float(p.z)
+    except Exception:
+        return None
+
+
+def bot_pos(bot):
+    try:
+        return get_pos(bot.entity)
+    except Exception:
+        return None
+
+
+def fmt_pos(pos):
+    if pos is None:
+        return '(unknown)'
+    try:
+        return f'({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f})'
+    except Exception:
+        return str(pos)
+
+
+def dist2d(ax, az, bx, bz):
+    return math.hypot(ax - bx, az - bz)
+
+
+def dist3d(a, b):
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+def js_error_message(exc):
+    js = getattr(exc, 'js', None)
+    if js:
+        try:
+            first = str(js).strip().splitlines()[0]
+        except Exception:
+            first = str(js).strip()
+        if first.startswith('Error:'):
+            first = first[len('Error:'):].strip()
+        return first
+    return str(exc)
+
+
+def json_call(func, *args, timeout=10):
+    try:
+        raw = func(*args, timeout=timeout)
+    except Exception as exc:
+        return {'ok': False, 'error': f'JS call failed: {js_error_message(exc)}'}
+    try:
+        return json.loads(str(raw))
+    except Exception:
+        return {'ok': False, 'error': f'unparseable JS result: {raw}'}
+
+
+def safe_block_at(bot, x, y, z):
+    try:
+        return bot.blockAt(Vec3(int(x), int(y), int(z)))
+    except Exception:
+        return None
+
+
+def block_name(block):
+    if block is None:
+        return None
+    try:
+        return str(block.name)
+    except Exception:
+        return None
+
+
+def get_block_props(block):
+    if block is None:
+        return None
+    try:
+        getter = getattr(block, 'getProperties', None)
+        if callable(getter):
+            return getter()
+        if getter is not None:
+            return getter
+    except Exception:
+        pass
+    return None
+
+
+def props_open(props):
+    if props is None:
+        return None
+    try:
+        if isinstance(props, dict) and 'open' in props:
+            return bool(props.get('open'))
+    except Exception:
+        pass
+    for accessor in (lambda: props.open, lambda: props['open']):
+        try:
+            value = accessor()
+            if value is not None:
+                return bool(value)
+        except Exception:
+            pass
+    try:
+        text = str(props)
+        if 'open: true' in text:
+            return True
+        if 'open: false' in text:
+            return False
+    except Exception:
+        pass
+    return None
+
+
+def is_water_name(name):
+    if not name:
+        return False
+    low = name.lower()
+    return ('water' in low) or low in ('bubble_column', 'kelp', 'kelp_plant', 'seagrass', 'tall_seagrass', 'ice', 'packed_ice', 'blue_ice')
+
+
+def is_gate_name(name):
+    return bool(name and 'gate' in name.lower())
+
+
+def is_door_name(name):
+    if not name:
+        return False
+    low = name.lower()
+    return (low == 'door' or low.endswith('_door')) and 'trapdoor' not in low and 'iron' not in low
+
+
+def is_sapling_name(name):
+    if not name:
+        return False
+    low = name.lower()
+    return any(h in low for h in SAPLING_ITEM_HINTS)
+
+
+def inventory_counts(bot):
+    out = {}
+    try:
+        for item in bot.inventory.items():
+            if item is None:
+                continue
+            name = str(item.name)
+            out[name] = out.get(name, 0) + int(item.count)
+    except Exception:
+        pass
+    return out
+
+
+def sapling_items(bot):
+    return {name: count for name, count in inventory_counts(bot).items() if is_sapling_name(name) and count > 0}
+
+
+def stop_movement(bot):
+    for state in ('forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak'):
+        try:
+            bot.setControlState(state, False)
+        except Exception:
+            pass
+
+
+def stop_pathfinder_raw(bot):
+    try:
+        bot.pathfinder.setGoal(None)
+    except Exception:
+        pass
+
+
+def estimate_ambient_light(time_of_day, raining, storm):
+    t = float(time_of_day)
+    if 0.0 <= t < 11000.0:
+        light = 15.0
+    elif t < 13000.0:
+        light = 15.0 - ((t - 11000.0) / 2000.0) * 11.0
+    elif t <= 23000.0:
+        light = 4.0
+    elif t < 24000.0:
+        light = 4.0 + ((t - 23000.0) / 1000.0) * 11.0
+    else:
+        light = 4.0
+    if storm:
+        light -= 11.0
+    elif raining:
+        light -= 8.0
+    return max(0.0, min(15.0, light))
+
+
+class BotContext:
+    def __init__(self, logger, shared=None):
+        self.logger = logger
+        self.shared = shared if shared is not None else {}
+        self.bot = None
+        self.session_number = 0
+        self.disconnected = False
+        self.dead = False
+        self.death_count = 0
+        self.spawn_count = 0
+        # Persistent home anchors survive reconnects within this process.
+        self.spawn_point = self.shared.get('spawn_point')
+        self.bed_pos = self.shared.get('bed_pos')
+        self.chest_pos = self.shared.get('chest_pos')
+        self.first_login_chatted = False
+        self.path_status = ''
+        self.path_status_time = 0.0
+        self.goal_reached_time = 0.0
+        self.opened_doors = {}           # (x, y, z) -> opened_at
+        self.door_last_try = {}          # (x, y, z) -> last activate attempt
+        self.failed_trees = {}           # rounded tree coord -> retry_after
+        self.failed_drops = {}           # drop entity key -> retry_after
+        self.replant_cooldown_until = 0.0
+        self.last_surface_pos = None
+        self.last_dry_land = None
+        self.spoken_done_episode = False
+        self.after_return_hide = False
+        self.last_messagestr = ''
+        self.last_game_info = ''
+        self.tree_count = 0
+        self.logs_chopped = 0
+        self.saplings_planted = 0
+        self.creeper_encounters = 0
+        self.last_scan_time = 0.0
+
+
+def read_env(ctx):
+    bot = ctx.bot
+    t = 0
+    day = 0
+    try:
+        t = int(bot.time.timeOfDay)
+    except Exception:
+        pass
+    try:
+        day = int(bot.time.day)
+    except Exception:
+        pass
+    raining = False
+    thunder = 0
+    try:
+        raining = bool(bot.isRaining)
+    except Exception:
+        pass
+    try:
+        thunder = int(bot.thunderState)
+    except Exception:
+        thunder = 0
+    storm = bool(raining and thunder > 0)
+    light = estimate_ambient_light(t, raining, storm)
+    return_time = bool(storm or (RETURN_TICK <= t <= SLEEP_END_TICK))
+    sleep_ok = bool(storm or (SLEEP_START_TICK <= t <= SLEEP_END_TICK))
+    too_dark = light < LIGHT_SAFE_THRESHOLD
+    return {
+        'time_of_day': t,
+        'day': day,
+        'raining': raining,
+        'thunder': thunder,
+        'storm': storm,
+        'light': light,
+        'return_time': return_time,
+        'sleep_ok': sleep_ok,
+        'too_dark': too_dark,
+    }
+
+
+def env_brief(env):
+    return (
+        f"time={env['time_of_day']} day={env['day']} rain={env['raining']} "
+        f"thunder={env['thunder']} storm={env['storm']} light={env['light']:.1f} "
+        f"return={env['return_time']} sleep_ok={env['sleep_ok']}"
+    )
+
+
+def within_home(ctx, x, z, limit=HOME_LIMIT):
+    if ctx.spawn_point is not None:
+        if dist2d(x, z, ctx.spawn_point[0], ctx.spawn_point[2]) > limit:
+            return False
+    if ctx.bed_pos is not None:
+        if dist2d(x, z, ctx.bed_pos[0] + 0.5, ctx.bed_pos[2] + 0.5) > limit:
+            return False
+    return True
+
+
+def home_dist(ctx, x, z):
+    if ctx.spawn_point is None:
+        return 0.0
+    return dist2d(x, z, ctx.spawn_point[0], ctx.spawn_point[2])
+
+
+def bot_chat(ctx, text):
+    bot = ctx.bot
+    text = str(text).replace('\n', ' ').strip()
+    if not text:
+        return
+    chunks = []
+    while len(text) > 220:
+        cut = text.rfind(' ', 0, 220)
+        if cut < 80:
+            cut = 220
+        chunks.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text:
+        chunks.append(text)
+    for chunk in chunks:
+        try:
+            bot.chat(chunk)
+            ctx.logger.log(f'[chat] -> {chunk}')
+        except Exception as exc:
+            ctx.logger.log(f'[chat] FAILED to send {chunk!r}: {js_error_message(exc)}')
+
+
+def setup_pathfinder(ctx):
+    bot = ctx.bot
+    try:
+        movements = Movements(bot)
+        movements.canDig = False
+        movements.allow1by1towers = False
+        movements.allowParkour = False
+        movements.allowFreeMotion = False
+        movements.allowSprinting = True
+        movements.canOpenDoors = False
+        try:
+            movements.maxDropDown = 3
+        except Exception:
+            pass
+        try:
+            movements.liquidCost = 1000
+        except Exception:
+            pass
+        try:
+            movements.allowEntityDetection = False
+        except Exception:
+            pass
+        augment = json_call(AUGMENT_MOVEMENTS_JS, bot, movements)
+        bot.pathfinder.setMovements(movements)
+        try:
+            bot.pathfinder.thinkTimeout = 5000
+            bot.pathfinder.tickTimeout = 40
+        except Exception:
+            pass
+        ctx.logger.log(
+            f'[pathfinder] configured canDig=False towers=False parkour=False '
+            f'canOpenDoors=False maxDropDown=3 avoidCount={augment.get("avoidCount")} '
+            f'augment_ok={augment.get("ok")}'
+        )
+    except Exception as exc:
+        ctx.logger.log(f'[pathfinder] setup FAILED: {js_error_message(exc)}')
+
+
+def find_block_coords(ctx, kind, max_distance, count=200):
+    try:
+        result = json_call(FIND_BLOCKS_JS, ctx.bot, kind, float(max_distance), int(count))
+    except Exception as exc:
+        ctx.logger.log(f'[find:{kind}] error: {js_error_message(exc)}')
+        return []
+    if isinstance(result, dict):
+        ctx.logger.log(f'[find:{kind}] findBlocks error: {result.get("error")}')
+        return []
+    if not isinstance(result, list):
+        return []
+    out = []
+    for item in result:
+        try:
+            out.append((int(item[0]), int(item[1]), int(item[2])))
+        except Exception:
+            continue
+    return out
+
+
+def surface_at(ctx, x, z):
+    try:
+        result = json_call(SURFACE_AT_JS, ctx.bot, Vec3, int(math.floor(x)), int(math.floor(z)))
+    except Exception as exc:
+        return {'ok': False, 'error': js_error_message(exc)}
+    return result if isinstance(result, dict) else {'ok': False, 'error': 'bad surface result'}
+
+
+def normalize_door_coord(ctx, x, y, z):
+    below = safe_block_at(ctx.bot, x, y - 1, z)
+    if is_door_name(block_name(below)):
+        return (int(x), int(y - 1), int(z))
+    return (int(x), int(y), int(z))
+
+
+def door_open_state(ctx, coord):
+    block = safe_block_at(ctx.bot, coord[0], coord[1], coord[2])
+    if not is_door_name(block_name(block)):
+        for dy in (1, -1):
+            alt = safe_block_at(ctx.bot, coord[0], coord[1] + dy, coord[2])
+            if is_door_name(block_name(alt)):
+                block = alt
+                break
+    if not is_door_name(block_name(block)):
+        return None
+    return props_open(get_block_props(block))
+
+
+def toggle_door(ctx, coord, want_open):
+    key = normalize_door_coord(ctx, coord[0], coord[1], coord[2])
+    bot = ctx.bot
+    for attempt in range(1, 3):
+        state = door_open_state(ctx, key)
+        if state is None:
+            ctx.logger.log(f'[door] {key} no longer a door')
+            return False
+        if state == want_open:
+            return True
+        for dy in (0, 1, -1):
+            bx, by, bz = key[0], key[1] + dy, key[2]
+            block = safe_block_at(bot, bx, by, bz)
+            if not is_door_name(block_name(block)):
+                continue
+            res = json_call(ACTIVATE_BLOCK_JS, bot, Vec3, bx, by, bz, timeout=6)
+            if not res.get('ok'):
+                ctx.logger.log(
+                    f'[door] activate {key} attempt {attempt} dy={dy} failed: {res.get("error")}'
+                )
+            time.sleep(0.55)
+            state = door_open_state(ctx, key)
+            if state == want_open:
+                ctx.logger.log(f'[door] {cur_name(ctx, key)} {key} now {"open" if want_open else "closed"}')
+                return True
+        time.sleep(0.2)
+    ctx.logger.log(
+        f'[door] FAILED to {"open" if want_open else "close"} {key}; '
+        f'state={door_open_state(ctx, key)}'
+    )
+    return False
+
+
+def cur_name(ctx, coord):
+    return block_name(safe_block_at(ctx.bot, coord[0], coord[1], coord[2])) or '?'
+
+
+def list_doors(ctx, max_distance=28.0):
+    coords = find_block_coords(ctx, 'doors', max_distance, 120)
+    unique = {}
+    for x, y, z in coords:
+        key = normalize_door_coord(ctx, x, y, z)
+        unique[key] = True
+    return list(unique.keys())
+
+
+def ensure_door_open(ctx, coord):
+    key = normalize_door_coord(ctx, coord[0], coord[1], coord[2])
+    state = door_open_state(ctx, key)
+    if state is None:
+        return False
+    if state:
+        ctx.opened_doors[key] = time.time()
+        return True
+    if toggle_door(ctx, key, True):
+        ctx.opened_doors[key] = time.time()
+        return True
+    return False
+
+
+def close_opened_doors(ctx, force=False):
+    if not ctx.opened_doors:
+        return
+    pos = bot_pos(ctx.bot)
+    if pos is None:
+        return
+    now = time.time()
+    for key in list(ctx.opened_doors.keys()):
+        state = door_open_state(ctx, key)
+        if state is None or state is False:
+            ctx.opened_doors.pop(key, None)
+            ctx.door_last_try.pop(key, None)
+            continue
+        door_center = (key[0] + 0.5, key[1] + 0.5, key[2] + 0.5)
+        reach_d = dist3d((pos[0], pos[1] + 1.4, pos[2]), door_center)
+        if reach_d > 4.1:
+            # Too far to interact; the server would reject the click. Keep it
+            # tracked so we can close it once we are near again.
+            continue
+        if not force:
+            d = math.hypot(pos[0] - door_center[0], pos[2] - door_center[2])
+            if d <= 2.4:
+                continue
+            if now - ctx.door_last_try.get(key, 0.0) < 1.0:
+                continue
+            # If the bot is physically standing in the doorway, do not shut it.
+            bx, by, bz = int(math.floor(pos[0])), int(math.floor(pos[1])), int(math.floor(pos[2]))
+            if bx == key[0] and bz == key[2] and by in (key[1], key[1] + 1):
+                continue
+        ctx.door_last_try[key] = now
+        if toggle_door(ctx, key, False):
+            ctx.opened_doors.pop(key, None)
+            ctx.door_last_try.pop(key, None)
+
+
+def set_nav_goal(ctx, goal):
+    bot = ctx.bot
+    ctx.path_status = ''
+    ctx.path_status_time = time.time()
+    ctx.goal_reached_time = 0.0
+    try:
+        bot.pathfinder.setGoal(goal)
+        return True
+    except Exception as exc:
+        ctx.logger.log(f'[nav] setGoal error: {js_error_message(exc)}')
+        return False
+
+
+def navigate_to(
+    ctx, gx, gy, gz, goal_range=2.0, timeout=25.0, allow_doors=True,
+    xz_only=False, abort_check=None, label='nav', close_doors=True
+):
+    bot = ctx.bot
+    start = time.time()
+    gx, gy, gz = float(gx), float(gy), float(gz)
+    if ctx.disconnected or ctx.dead:
+        return ('interrupted', 'disconnect')
+    stop_pathfinder_raw(bot)
+    if xz_only:
+        goal = GoalNearXZ(float(gx), float(gz), float(goal_range))
+    else:
+        goal = GoalNear(float(gx), float(gy), float(gz), float(goal_range))
+    if not set_nav_goal(ctx, goal):
+        return ('failed', 'goal_error')
+    ctx.logger.log(
+        f'[nav:{label}] start target=({gx:.1f},{gy:.1f},{gz:.1f}) range={goal_range} '
+        f'from={fmt_pos(bot_pos(bot))} timeout={timeout}s xz_only={xz_only}'
+    )
+    attempted_doors = set()
+    last_progress = time.time()
+    last_check_pos = bot_pos(bot)
+    reached = False
+    while time.time() - start < timeout:
+        if ctx.disconnected or ctx.dead:
+            stop_pathfinder_raw(bot)
+            if close_doors:
+                close_opened_doors(ctx, force=True)
+            return ('interrupted', 'disconnect')
+        if abort_check is not None:
+            try:
+                reason = abort_check()
+            except Exception as exc:
+                ctx.logger.log(f'[nav:{label}] abort_check error: {exc}')
+                reason = None
+            if reason:
+                stop_pathfinder_raw(bot)
+                if close_doors:
+                    close_opened_doors(ctx, force=False)
+                ctx.logger.log(
+                    f'[nav:{label}] interrupted by {reason} at {fmt_pos(bot_pos(bot))} '
+                    f'after {time.time() - start:.1f}s'
+                )
+                return ('interrupted', reason)
+        pos = bot_pos(bot)
+        if pos is None:
+            time.sleep(NAV_TICK)
+            continue
+        if xz_only:
+            d = dist2d(pos[0], pos[2], gx, gz)
+        else:
+            d = dist3d(pos, (gx, gy, gz))
+        if d <= goal_range + 0.9:
+            reached = True
+            break
+        if last_check_pos is None or dist3d(pos, last_check_pos) > 0.6:
+            last_check_pos = pos
+            last_progress = time.time()
+        if close_doors:
+            close_opened_doors(ctx, force=False)
+        status = ctx.path_status
+        status_age = time.time() - ctx.path_status_time
+        if status in ('noPath', 'timeout') and status_age > 1.0:
+            if not allow_doors:
+                ctx.logger.log(
+                    f'[nav:{label}] pathfinder status={status} at {fmt_pos(pos)} d={d:.1f}'
+                )
+                stop_pathfinder_raw(bot)
+                if close_doors:
+                    close_opened_doors(ctx, force=True)
+                return ('failed', status)
+            ctx.logger.log(
+                f'[nav:{label}] status={status}; trying door fallback near target '
+                f'from {fmt_pos(pos)} d={d:.1f}'
+            )
+            stop_pathfinder_raw(bot)
+            doors = list_doors(ctx, 32.0)
+            if not doors:
+                ctx.logger.log(f'[nav:{label}] no doors found within 32 blocks')
+                if close_doors:
+                    close_opened_doors(ctx, force=True)
+                return ('failed', status)
+            doors.sort(key=lambda c: (
+                dist2d(c[0] + 0.5, c[2] + 0.5, gx, gz) + 0.35 * dist2d(c[0] + 0.5, c[2] + 0.5, pos[0], pos[2])
+            ))
+            opened_any = False
+            for door in doors[:4]:
+                key = normalize_door_coord(ctx, door[0], door[1], door[2])
+                if key in attempted_doors:
+                    continue
+                attempted_doors.add(key)
+                ctx.logger.log(f'[nav:{label}] door fallback candidate {key} {cur_name(ctx, key)}')
+                stop_pathfinder_raw(bot)
+                gw = GoalNear(float(key[0]), float(key[1]), float(key[2]), 2.3)
+                if not set_nav_goal(ctx, gw):
+                    continue
+                approach_start = time.time()
+                approach_ok = False
+                while time.time() - approach_start < 9.0:
+                    if ctx.disconnected or ctx.dead:
+                        break
+                    if abort_check is not None:
+                        try:
+                            r = abort_check()
+                        except Exception:
+                            r = None
+                        if r:
+                            stop_pathfinder_raw(bot)
+                            if close_doors:
+                                close_opened_doors(ctx, force=False)
+                            return ('interrupted', r)
+                    p2 = bot_pos(bot)
+                    if p2 is None:
+                        time.sleep(NAV_TICK)
+                        continue
+                    if dist3d(p2, (key[0] + 0.5, key[1], key[2] + 0.5)) <= 4.2:
+                        approach_ok = True
+                        break
+                    if ctx.path_status in ('noPath', 'timeout') and time.time() - ctx.path_status_time > 0.9:
+                        break
+                    time.sleep(NAV_TICK)
+                stop_pathfinder_raw(bot)
+                if not approach_ok:
+                    ctx.logger.log(
+                        f'[nav:{label}] could not approach door {key} at {fmt_pos(bot_pos(bot))}'
+                    )
+                    continue
+                if ensure_door_open(ctx, key):
+                    ctx.logger.log(f'[nav:{label}] opened/ensured door {key}; retrying target')
+                    opened_any = True
+                    break
+                ctx.logger.log(f'[nav:{label}] failed opening door {key}')
+            if not opened_any:
+                if close_doors:
+                    close_opened_doors(ctx, force=True)
+                return ('failed', f'door_fallback_failed:{status}')
+            # Retry the original goal through the opened door.
+            goal2 = (GoalNearXZ(float(gx), float(gz), float(goal_range))
+                     if xz_only else GoalNear(float(gx), float(gy), float(gz), float(goal_range)))
+            if not set_nav_goal(ctx, goal2):
+                return ('failed', 'goal_error_retry')
+            last_progress = time.time()
+            last_check_pos = bot_pos(bot)
+            continue
+        if time.time() - last_progress > 7.0:
+            ctx.logger.log(
+                f'[nav:{label}] no progress for 7s at {fmt_pos(pos)} d={d:.1f} '
+                f'pf_status={ctx.path_status!r}; aborting'
+            )
+            stop_pathfinder_raw(bot)
+            if close_doors:
+                close_opened_doors(ctx, force=True)
+            return ('failed', 'stuck')
+        time.sleep(NAV_TICK)
+    stop_pathfinder_raw(bot)
+    if close_doors:
+        close_opened_doors(ctx, force=False)
+    if reached:
+        ctx.logger.log(
+            f'[nav:{label}] reached {fmt_pos(bot_pos(bot))} in {time.time() - start:.1f}s'
+        )
+        return ('ok', None)
+    ctx.logger.log(
+        f'[nav:{label}] FAILED timeout after {time.time() - start:.1f}s at '
+        f'{fmt_pos(bot_pos(bot))} last_status={ctx.path_status!r}'
+    )
+    if close_doors:
+        close_opened_doors(ctx, force=True)
+    return ('failed', 'timeout')
+
+
+# ---------------------------------------------------------------------------
+# Position safety: water, tunnels, creeper fleeing
+# ---------------------------------------------------------------------------
+def block_at_pos(ctx, x, y, z):
+    return safe_block_at(ctx.bot, math.floor(x), math.floor(y), math.floor(z))
+
+
+def bot_in_water(ctx):
+    pos = bot_pos(ctx.bot)
+    if pos is None:
+        return False
+    for dy in (0.1, 0.9, 1.5):
+        b = block_at_pos(ctx, pos[0], pos[1] + dy, pos[2])
+        if is_water_name(block_name(b)):
+            return True
+    return False
+
+
+def recover_from_water(ctx):
+    bot = ctx.bot
+    pos = bot_pos(bot)
+    if pos is None:
+        return False
+    ctx.logger.log(
+        f'[water] bot entered water at {fmt_pos(pos)}; last_dry={fmt_pos(ctx.last_dry_land)}; escaping'
+    )
+    stop_pathfinder_raw(bot)
+    target = ctx.last_dry_land
+    if target is None or dist2d(pos[0], pos[2], target[0], target[2]) < 1.0:
+        if ctx.spawn_point is not None:
+            target = ctx.spawn_point
+        else:
+            target = (pos[0], pos[1], pos[2] + 1.0)
+    start = time.time()
+    while time.time() - start < 4.5 and not ctx.disconnected and not ctx.dead:
+        if not bot_in_water(ctx):
+            stop_movement(bot)
+            p2 = bot_pos(bot)
+            if p2 is not None:
+                ctx.last_dry_land = p2
+            ctx.logger.log(f'[water] escaped water to {fmt_pos(bot_pos(bot))}')
+            return True
+        p = bot_pos(bot)
+        if p is None:
+            break
+        dx = target[0] - p[0]
+        dz = target[2] - p[2]
+        if abs(dx) + abs(dz) < 0.2:
+            dz = 1.0
+        yaw = math.atan2(-dx, dz)
+        try:
+            bot.look(yaw, 0, True)
+            bot.setControlState('forward', True)
+            bot.setControlState('jump', True)
+            bot.setControlState('sprint', True)
+        except Exception:
+            pass
+        time.sleep(0.15)
+    stop_movement(bot)
+    ctx.logger.log(f'[water] escape timeout at {fmt_pos(bot_pos(bot))} target={fmt_pos(target)}')
+    return not bot_in_water(ctx)
+
+
+def is_underground(ctx):
+    pos = bot_pos(ctx.bot)
+    if pos is None:
+        return False, None
+    surf = surface_at(ctx, pos[0], pos[2])
+    if not surf.get('ok'):
+        return False, surf
+    surface_y = float(surf['y']) + 1.0
+    under = pos[1] < surface_y - 2.5
+    return under, surf
+
+
+def update_position_tracking(ctx):
+    pos = bot_pos(ctx.bot)
+    if pos is None:
+        return
+    if bot_in_water(ctx):
+        return
+    try:
+        on_ground = bool(ctx.bot.entity.onGround)
+    except Exception:
+        on_ground = True
+    if on_ground:
+        ctx.last_dry_land = pos
+    under, surf = is_underground(ctx)
+    if not under:
+        ctx.last_surface_pos = pos
+
+
+def escape_from_tunnel(ctx):
+    pos = bot_pos(ctx.bot)
+    under, surf = is_underground(ctx)
+    ctx.logger.log(
+        f'[tunnel] bot is underground/low at {fmt_pos(pos)} surface={surf}; escaping toward daylight'
+    )
+    stop_pathfinder_raw(ctx.bot)
+    target = ctx.last_surface_pos
+    if target is None and ctx.spawn_point is not None:
+        target = ctx.spawn_point
+    if target is None:
+        target = pos
+    res = navigate_to(
+        ctx, target[0], target[1], target[2], goal_range=2.5, timeout=12.0,
+        allow_doors=True, abort_check=lambda: interrupt_reason(ctx, check_time=True),
+        label='escape_tunnel'
+    )
+    if res[0] == 'ok':
+        ctx.logger.log(f'[tunnel] escaped to surface at {fmt_pos(bot_pos(ctx.bot))}')
+        return res
+    # Fallback: walk directly toward the remembered surface position.
+    ctx.logger.log(f'[tunnel] pathfinder failed ({res}); walking directly toward surface')
+    start = time.time()
+    bot = ctx.bot
+    while time.time() - start < 4.0 and not ctx.disconnected and not ctx.dead:
+        r = interrupt_reason(ctx, check_time=True)
+        if r:
+            stop_movement(bot)
+            return ('interrupted', r)
+        p = bot_pos(bot)
+        if p is None:
+            break
+        if not is_underground(ctx)[0]:
+            break
+        dx = target[0] - p[0]
+        dz = target[2] - p[2]
+        if abs(dx) + abs(dz) < 0.3:
+            break
+        yaw = math.atan2(-dx, dz)
+        try:
+            bot.look(yaw, 0, True)
+            bot.setControlState('forward', True)
+            bot.setControlState('jump', True)
+        except Exception:
+            pass
+        time.sleep(0.15)
+    stop_movement(bot)
+    ok = not is_underground(ctx)[0]
+    ctx.logger.log(f'[tunnel] direct escape {"succeeded" if ok else "failed"} at {fmt_pos(bot_pos(bot))}')
+    return ('ok' if ok else 'failed', None)
+
+
+def get_creepers(ctx):
+    try:
+        result = json_call(CREEPERS_JS, ctx.bot)
+    except Exception:
+        return []
+    if not isinstance(result, list):
+        return []
+    return result
+
+
+def nearest_creeper(ctx):
+    pos = bot_pos(ctx.bot)
+    if pos is None:
+        return None
+    best = None
+    for e in get_creepers(ctx):
+        try:
+            ep = (float(e['x']), float(e['y']), float(e['z']))
+            d = dist3d(pos, ep)
+        except Exception:
+            continue
+        if best is None or d < best[0]:
+            best = (d, e, ep)
+    return best
+
+
+def flee_creepers(ctx):
+    bot = ctx.bot
+    ctx.creeper_encounters += 1
+    ctx.logger.log(f'[creeper] encounter #{ctx.creeper_encounters}: fleeing')
+    stop_pathfinder_raw(bot)
+    stop_movement(bot)
+    start = time.time()
+    lost_since = None
+    max_dist = 0.0
+    last_log = 0.0
+    last_pos_check = bot_pos(bot)
+    last_move_time = time.time()
+    while not ctx.disconnected and not ctx.dead:
+        nearest = nearest_creeper(ctx)
+        pos = bot_pos(bot)
+        if pos is None:
+            time.sleep(0.15)
+            continue
+        if nearest is None:
+            dist = 999.0
+            cp = None
+        else:
+            dist, ent, cp = nearest
+        max_dist = max(max_dist, dist if dist < 900 else max_dist)
+        if dist > CREEPER_LOST_DISTANCE:
+            if lost_since is None:
+                lost_since = time.time()
+                ctx.logger.log(
+                    f'[creeper] no creeper within {CREEPER_LOST_DISTANCE:.0f} blocks '
+                    f'(nearest={dist:.1f}); confirming aggro loss'
+                )
+            stop_movement(bot)
+            if time.time() - lost_since >= CREEPER_LOST_CONFIRM:
+                ctx.logger.log(
+                    f'[creeper] aggro lost after {time.time() - start:.1f}s '
+                    f'max_dist={max_dist:.1f} at {fmt_pos(pos)}'
+                )
+                return
+            time.sleep(0.15)
+            continue
+        lost_since = None
+        # Direction directly away from nearest creeper.
+        away_x = pos[0] - cp[0]
+        away_z = pos[2] - cp[2]
+        mag = math.hypot(away_x, away_z)
+        if mag < 0.05:
+            ang = random.uniform(0, 2 * math.pi)
+            away_x, away_z = math.cos(ang), math.sin(ang)
+        else:
+            away_x /= mag
+            away_z /= mag
+        # Choose best rotated direction that stays inside home radius and avoids water/gates.
+        best_vec = None
+        best_score = -1e9
+        angle_deg = [0, 25, -25, 50, -50, 75, -75, 100, -100, 130, -130, 160, -160, 180]
+        for deg in angle_deg:
+            rad = math.radians(deg)
+            ca, sa = math.cos(rad), math.sin(rad)
+            vx = away_x * ca - away_z * sa
+            vz = away_x * sa + away_z * ca
+            tx = pos[0] + vx * 2.2
+            tz = pos[2] + vz * 2.2
+            if not within_home(ctx, tx, tz, HOME_LIMIT):
+                continue
+            feet = block_at_pos(ctx, tx, pos[1] + 0.2, tz)
+            body = block_at_pos(ctx, tx, pos[1] + 1.2, tz)
+            below = block_at_pos(ctx, tx, pos[1] - 0.6, tz)
+            fn, bn, low_n = block_name(feet), block_name(body), block_name(below)
+            if is_water_name(fn) or is_water_name(bn) or is_water_name(low_n):
+                continue
+            if is_gate_name(fn) or is_gate_name(bn) or is_gate_name(low_n):
+                continue
+            blocked = False
+            for blk in (feet, body):
+                if blk is not None:
+                    try:
+                        if blk.boundingBox == 'block':
+                            blocked = True
+                            break
+                    except Exception:
+                        pass
+            score = (vx * away_x + vz * away_z) * 10.0 - (8.0 if blocked else 0.0)
+            if score > best_score:
+                best_score = score
+                best_vec = (vx, vz)
+        if best_vec is None:
+            # Tight boundary: try tangent directions without hard home check fallback.
+            best_vec = (-away_z, away_x)
+            tx, tz = pos[0] + best_vec[0] * 2.0, pos[2] + best_vec[1] * 2.0
+            if not within_home(ctx, tx, tz, HOME_LIMIT):
+                best_vec = (away_z, -away_x)
+        vx, vz = best_vec
+        yaw = math.atan2(-vx, vz)
+        try:
+            bot.look(yaw, 0, True)
+            bot.setControlState('sprint', True)
+            bot.setControlState('forward', True)
+        except Exception:
+            pass
+        now = time.time()
+        if last_pos_check is not None and dist3d(pos, last_pos_check) > 0.4:
+            last_pos_check = pos
+            last_move_time = now
+        if now - last_move_time > 0.5:
+            try:
+                bot.setControlState('jump', True)
+            except Exception:
+                pass
+            time.sleep(0.12)
+            try:
+                bot.setControlState('jump', False)
+            except Exception:
+                pass
+            last_move_time = now
+        if now - last_log >= 1.0:
+            ctx.logger.log(
+                f'[creeper] fleeing dist={dist:.1f} pos={fmt_pos(pos)} '
+                f'home_dist={home_dist(ctx, pos[0], pos[2]):.1f} elapsed={now - start:.1f}s'
+            )
+            last_log = now
+        if now - start > 45.0:
+            ctx.logger.log('[creeper] flee timeout after 45s; stopping and resuming')
+            break
+        time.sleep(0.15)
+    stop_movement(bot)
+    close_opened_doors(ctx, force=False)
+
+
+def interrupt_reason(ctx, check_time=True):
+    if ctx.disconnected or ctx.dead:
+        return 'disconnect'
+    creep = nearest_creeper(ctx)
+    if creep is not None and creep[0] <= CREEPER_DETECT_RADIUS:
+        return 'creeper'
+    if check_time:
+        env = read_env(ctx)
+        if env['storm']:
+            return 'storm'
+        if env['return_time']:
+            return 'night'
+        if env['too_dark']:
+            return 'dark'
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Home base discovery, chest storage, bed/sleep
+# ---------------------------------------------------------------------------
+def ensure_bed(ctx, max_distance=64.0):
+    bot = ctx.bot
+    if ctx.bed_pos is not None:
+        b = safe_block_at(bot, ctx.bed_pos[0], ctx.bed_pos[1], ctx.bed_pos[2])
+        n = block_name(b)
+        if n and (n == 'bed' or n.endswith('_bed')):
+            return ctx.bed_pos
+        ctx.bed_pos = None
+        ctx.shared.pop('bed_pos', None)
+    coords = find_block_coords(ctx, 'beds', max_distance, 200)
+    if not coords:
+        ctx.logger.log(f'[bed] no bed found within {max_distance:.0f} blocks at {fmt_pos(bot_pos(bot))}')
+        return None
+    anchor = ctx.spawn_point if ctx.spawn_point is not None else bot_pos(bot)
+    if anchor is None:
+        ctx.bed_pos = coords[0]
+    else:
+        coords.sort(key=lambda c: dist2d(c[0] + 0.5, c[2] + 0.5, anchor[0], anchor[2]))
+        ctx.bed_pos = coords[0]
+    ctx.shared['bed_pos'] = ctx.bed_pos
+    ctx.logger.log(
+        f'[bed] nearest bed to spawn at {ctx.bed_pos} ({cur_name(ctx, ctx.bed_pos)})'
+    )
+    return ctx.bed_pos
+
+
+def ensure_chest(ctx, max_distance=64.0):
+    bot = ctx.bot
+    if ctx.chest_pos is not None:
+        b = safe_block_at(bot, ctx.chest_pos[0], ctx.chest_pos[1], ctx.chest_pos[2])
+        n = block_name(b)
+        if n in ('chest', 'trapped_chest', 'barrel'):
+            return ctx.chest_pos
+        ctx.chest_pos = None
+        ctx.shared.pop('chest_pos', None)
+    coords = find_block_coords(ctx, 'chests', max_distance, 200)
+    if not coords:
+        ctx.logger.log(f'[chest] no chest found within {max_distance:.0f} blocks at {fmt_pos(bot_pos(bot))}')
+        return None
+    anchor = ctx.spawn_point if ctx.spawn_point is not None else bot_pos(bot)
+    if anchor is None:
+        ctx.chest_pos = coords[0]
+    else:
+        coords.sort(key=lambda c: dist2d(c[0] + 0.5, c[2] + 0.5, anchor[0], anchor[2]))
+        ctx.chest_pos = coords[0]
+    ctx.shared['chest_pos'] = ctx.chest_pos
+    ctx.logger.log(
+        f'[chest] nearest chest to spawn at {ctx.chest_pos} ({cur_name(ctx, ctx.chest_pos)})'
+    )
+    return ctx.chest_pos
+
+
+def summarize_item_list(items):
+    counts = {}
+    for item in items or []:
+        try:
+            name = str(item.get('name'))
+            count = int(item.get('count', 0))
+        except Exception:
+            continue
+        if count <= 0:
+            continue
+        counts[name] = counts.get(name, 0) + count
+    if not counts:
+        return 'empty'
+    return ', '.join(f'{name} x{counts[name]}' for name in sorted(counts))
+
+
+def chat_chest_contents(ctx, items):
+    text = summarize_item_list(items)
+    if text == 'empty':
+        bot_chat(ctx, 'Chest contents: empty.')
+    else:
+        bot_chat(ctx, f'Chest contents: {text}.')
+    ctx.logger.log(f'[chest] contents currently in chest: {text}')
+
+
+def store_inventory_in_chest(ctx):
+    """Walk to nearest chest, deposit everything, chat chest contents.
+    Returns None on success/attempt or an interruption reason string.
+    """
+    bot = ctx.bot
+    ensure_chest(ctx, 64.0)
+    if ctx.chest_pos is None:
+        ctx.logger.log('[chest] cannot store: no chest found near spawn')
+        bot_chat(ctx, "I couldn't find a chest near spawn to store my items.")
+        return None
+    before = inventory_counts(bot)
+    ctx.logger.log(f'[chest] inventory before storage: {before}')
+    cx, cy, cz = ctx.chest_pos
+    pos = bot_pos(bot)
+    if pos is None:
+        return 'disconnect'
+    if dist3d(pos, (cx + 0.5, cy, cz + 0.5)) > 3.2:
+        res = navigate_to(
+            ctx, cx, cy, cz, goal_range=2.0, timeout=20.0, allow_doors=True,
+            abort_check=make_abort_check(ctx, check_time=False), label='chest'
+        )
+        if res[0] == 'interrupted':
+            return res[1]
+        if res[0] != 'ok':
+            pos2 = bot_pos(bot)
+            if pos2 is None or dist3d(pos2, (cx + 0.5, cy, cz + 0.5)) > 4.5:
+                ctx.logger.log(
+                    f'[chest] FAILED to reach chest at {ctx.chest_pos}; pos={fmt_pos(pos2)}'
+                )
+                return None
+    result = json_call(CHEST_DEPOSIT_JS, bot, Vec3, cx, cy, cz, timeout=45)
+    if not result.get('ok'):
+        ctx.logger.log(f'[chest] deposit FAILED: {result.get("error")}')
+        return None
+    deposited = result.get('deposited') or []
+    errors = result.get('errors') or []
+    chest_items = result.get('chestItems') or []
+    remaining = result.get('remaining') or []
+    ctx.logger.log(
+        f'[chest] deposited: {summarize_item_list(deposited)} | errors={len(errors)}'
+    )
+    for err in errors[:10]:
+        ctx.logger.log(f'[chest] deposit error: {err}')
+    ctx.logger.log(f'[chest] chest now contains: {summarize_item_list(chest_items)}')
+    if remaining:
+        ctx.logger.log(f'[chest] inventory remaining after deposit: {summarize_item_list(remaining)}')
+    after = inventory_counts(bot)
+    ctx.logger.log(f'[chest] inventory after storage: {after} (before: {before})')
+    chat_chest_contents(ctx, chest_items)
+    return None
+
+
+def bed_half_candidates(ctx):
+    bed = ensure_bed(ctx, 64.0)
+    if bed is None:
+        return []
+    bx, by, bz = bed
+    coords = []
+    for dy in (0, 1, -1):
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                c = (bx + dx, by + dy, bz + dz)
+                n = block_name(safe_block_at(ctx.bot, *c))
+                if n and (n == 'bed' or n.endswith('_bed')):
+                    coords.append(c)
+    # Prefer the originally discovered/foot block first, then neighbors.
+    coords.sort(key=lambda c: (0 if c == bed else 1, abs(c[1] - by), abs(c[0] - bx) + abs(c[2] - bz)))
+    seen = set()
+    out = []
+    for c in coords:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def attempt_sleep(ctx):
+    bot = ctx.bot
+    bed = ensure_bed(ctx, 64.0)
+    if bed is None:
+        return False, 'bed not found near spawn', None
+    pos = bot_pos(bot)
+    if pos is not None and dist3d(pos, (bed[0] + 0.5, bed[1], bed[2] + 0.5)) > 3.0:
+        res = navigate_to(
+            ctx, bed[0], bed[1], bed[2], goal_range=1.8, timeout=18.0,
+            allow_doors=True, abort_check=make_abort_check(ctx, check_time=False),
+            label='bed'
+        )
+        if res[0] == 'interrupted':
+            return False, f'interrupted:{res[1]}', None
+    candidates = bed_half_candidates(ctx)
+    if not candidates:
+        return False, 'bed blocks missing', None
+    last_error = 'unknown'
+    for idx, coord in enumerate(candidates):
+        reason_check = interrupt_reason(ctx, check_time=False)
+        if reason_check:
+            return False, f'interrupted:{reason_check}', None
+        for nav_retry in range(2):
+            ctx.logger.log(
+                f'[bed] sleep attempt on {coord} ({cur_name(ctx, coord)}) '
+                f'try {idx + 1}.{nav_retry + 1}'
+            )
+            res = json_call(SLEEP_JS, bot, Vec3, coord[0], coord[1], coord[2], timeout=12)
+            if res.get('ok'):
+                time.sleep(0.25)
+                sleeping = False
+                try:
+                    sleeping = bool(bot.isSleeping)
+                except Exception:
+                    pass
+                ctx.logger.log(
+                    f'[bed] sleep accepted on {coord}; isSleeping={sleeping} '
+                    f'{env_brief(read_env(ctx))}'
+                )
+                return True, None, coord
+            err = str(res.get('error') or 'sleep failed')
+            last_error = err
+            ctx.logger.log(
+                f'[bed] sleep FAILED on {coord}: {err} '
+                f'last_game_info={ctx.last_game_info!r} {env_brief(read_env(ctx))}'
+            )
+            low = err.lower()
+            if ('too far' in low or 'cant click' in low) and nav_retry == 0:
+                ctx.logger.log(f'[bed] {err}; moving closer and retrying')
+                res2 = navigate_to(
+                    ctx, coord[0], coord[1], coord[2], goal_range=0.8, timeout=10.0,
+                    allow_doors=True, abort_check=make_abort_check(ctx, False),
+                    label='bed_closer'
+                )
+                if res2[0] == 'interrupted':
+                    return False, f'interrupted:{res2[1]}', None
+                continue
+            break
+        low = last_error.lower()
+        if ('not night' in low or "it's not night" in low or 'thunderstorm' in low
+                or 'possible' in low or 'now' in low):
+            # Time/weather refusal: other bed halves will not help.
+            return False, last_error, coord
+        if ('monsters nearby' in low or 'occupied' in low
+                or 'not sleeping' in low or 'already sleeping' in low):
+            return False, last_error, coord
+        # Try the other half for structural errors.
+        time.sleep(0.25)
+    return False, last_error, None
+
+
+def wait_for_sleep_window(ctx):
+    """Wait near the bed until vanilla allows sleep or weather clears.
+    Returns 'ready', 'weather_clear', or an interruption reason.
+    """
+    start = time.time()
+    last_log = 0.0
+    while not ctx.disconnected and not ctx.dead:
+        r = interrupt_reason(ctx, check_time=False)
+        if r:
+            return r
+        env = read_env(ctx)
+        if env['sleep_ok']:
+            return 'ready'
+        if not env['return_time'] and not env['storm'] and not env['too_dark']:
+            ctx.logger.log(
+                f'[bed] weather cleared/daylight while waiting for sleep at '
+                f'{fmt_pos(bot_pos(ctx.bot))} {env_brief(env)}'
+            )
+            return 'weather_clear'
+        now = time.time()
+        if now - last_log >= 5.0:
+            ctx.logger.log(
+                f'[bed] waiting for sleep window at {fmt_pos(bot_pos(ctx.bot))} '
+                f'elapsed={now - start:.1f}s {env_brief(env)}'
+            )
+            last_log = now
+        if now - start > 95.0:
+            ctx.logger.log('[bed] wait_for_sleep_window timed out after 95s')
+            return 'timeout'
+        time.sleep(0.35)
+    return 'disconnect'
+
+
+def wait_through_night(ctx):
+    """Called once bot.isSleeping is true. Returns 'morning', 'early', 'disconnect'."""
+    bot = ctx.bot
+    start = time.time()
+    day_seen = None
+    last_log = 0.0
+    while not ctx.disconnected and not ctx.dead:
+        try:
+            sleeping = bool(bot.isSleeping)
+        except Exception:
+            sleeping = False
+        env = read_env(ctx)
+        now = time.time()
+        in_morning = (
+            ((not env['storm']) and (env['time_of_day'] < RETURN_TICK))
+            or (env['time_of_day'] >= DAWN_START_TICK)
+        )
+        if not sleeping:
+            if in_morning:
+                ctx.logger.log(
+                    f'[bed] woke up in the morning after {now - start:.1f}s {env_brief(env)}'
+                )
+                return 'morning'
+            ctx.logger.log(
+                f'[bed] woke early after {now - start:.1f}s {env_brief(env)}'
+            )
+            return 'early'
+        if in_morning:
+            if day_seen is None:
+                day_seen = now
+            elif now - day_seen > 1.2:
+                ctx.logger.log(
+                    f'[bed] still sleeping into daytime; calling wake() {env_brief(env)}'
+                )
+                wr = json_call(WAKE_JS, bot, timeout=8)
+                ctx.logger.log(f'[bed] wake() result: {wr}')
+                for _ in range(15):
+                    time.sleep(0.1)
+                    try:
+                        if not bool(bot.isSleeping):
+                            break
+                    except Exception:
+                        break
+                ctx.logger.log(
+                    f'[bed] morning wake forced at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}'
+                )
+                return 'morning'
+        else:
+            day_seen = None
+        if now - last_log >= 10.0:
+            ctx.logger.log(
+                f'[bed] sleeping... elapsed={now - start:.1f}s isSleeping={sleeping} '
+                f'{env_brief(env)}'
+            )
+            last_log = now
+        time.sleep(0.3)
+    return 'disconnect'
+
+
+def morning_routine(ctx):
+    bot = ctx.bot
+    try:
+        if bool(bot.isSleeping):
+            wr = json_call(WAKE_JS, bot, timeout=8)
+            ctx.logger.log(f'[morning] still sleeping; wake() result: {wr}')
+            time.sleep(0.3)
+    except Exception:
+        pass
+    ctx.logger.log(
+        f'[morning] leaving bed at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}'
+    )
+    bot_chat(ctx, "Good morning! I'm up and heading out to wander and chop trees.")
+    ctx.spoken_done_episode = False
+    ctx.after_return_hide = False
+    update_position_tracking(ctx)
+
+
+# ---------------------------------------------------------------------------
+# Lumberjack tasks: drops, sapling replant, tree chopping
+# ---------------------------------------------------------------------------
+def make_abort_check(ctx, check_time=True):
+    return lambda: interrupt_reason(ctx, check_time=check_time)
+
+
+def inventory_diff(before, after):
+    diff = {}
+    for name, count in after.items():
+        delta = count - before.get(name, 0)
+        if delta > 0:
+            diff[name] = delta
+    for name, count in before.items():
+        delta = count - after.get(name, 0)
+        if delta > 0:
+            diff['-' + name] = delta
+    return diff
+
+
+def collect_drops(ctx, center=None, radius=DROP_COLLECT_RADIUS):
+    """Pick up nearby dropped item entities (wood blocks, saplings, leaves drops).
+    Returns an interruption reason string or None.
+    """
+    bot = ctx.bot
+    pos = bot_pos(bot)
+    if pos is None:
+        return 'disconnect'
+    raw = json_call(ITEM_DROPS_JS, bot)
+    if not isinstance(raw, list) or not raw:
+        return None
+    center_pos = center if center is not None else pos
+    now = time.time()
+    candidates = []
+    for e in raw:
+        try:
+            ep = (float(e['x']), float(e['y']), float(e['z']))
+        except Exception:
+            continue
+        if dist3d(ep, center_pos) > radius:
+            continue
+        if not within_home(ctx, ep[0], ep[2], HOME_LIMIT - 1.0):
+            continue
+        eid = e.get('id')
+        fkey = ('id', eid) if eid is not None else ('pos', round(ep[0], 1), round(ep[1], 1), round(ep[2], 1))
+        if now < ctx.failed_drops.get(fkey, 0.0):
+            continue
+        surface_block = block_at_pos(ctx, ep[0], ep[1], ep[2])
+        if is_water_name(block_name(surface_block)):
+            ctx.logger.log(f'[pickup] skipping drop in water at {fmt_pos(ep)}')
+            continue
+        d = dist3d(ep, pos)
+        candidates.append((d, ep, eid, fkey))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    before = inventory_counts(bot)
+    ctx.logger.log(
+        f'[pickup] {len(candidates)} drop(s) within {radius:.0f} of '
+        f'{fmt_pos(center_pos)}; collecting up to 25'
+    )
+    attempted = 0
+    for d, ep, eid, fkey in candidates[:25]:
+        r = interrupt_reason(ctx, check_time=True)
+        if r:
+            ctx.logger.log(f'[pickup] interrupted by {r} with {attempted} attempted')
+            return r
+        attempted += 1
+        ctx.logger.log(f'[pickup] moving to drop id={eid} at {fmt_pos(ep)} d={d:.1f}')
+        res = navigate_to(
+            ctx, ep[0], math.floor(ep[1]), ep[2], goal_range=1.4, timeout=10.0,
+            allow_doors=True, abort_check=make_abort_check(ctx, True),
+            label='pickup'
+        )
+        if res[0] == 'interrupted':
+            return res[1]
+        if res[0] != 'ok':
+            ctx.logger.log(f'[pickup] could not reach drop id={eid} at {fmt_pos(ep)}')
+            # Short direct walk fallback.
+            start = time.time()
+            while time.time() - start < 2.5 and not ctx.disconnected and not ctx.dead:
+                r = interrupt_reason(ctx, check_time=True)
+                if r:
+                    return r
+                p = bot_pos(bot)
+                if p is None:
+                    break
+                if dist2d(p[0], p[2], ep[0], ep[2]) < 1.2:
+                    break
+                dx, dz = ep[0] - p[0], ep[2] - p[2]
+                yaw = math.atan2(-dx, dz)
+                try:
+                    bot.look(yaw, 0, True)
+                    bot.setControlState('forward', True)
+                    bot.setControlState('jump', True)
+                except Exception:
+                    pass
+                time.sleep(0.15)
+            stop_movement(bot)
+        time.sleep(0.35)
+        p_after = bot_pos(bot)
+        if p_after is not None and dist3d(p_after, ep) > 2.6:
+            # Remember unreachable drops briefly so the bot does not loop on them.
+            ctx.failed_drops[fkey] = time.time() + 30.0
+            if res[0] == 'ok':
+                ctx.logger.log(
+                    f'[pickup] drop id={eid} still {dist3d(p_after, ep):.1f} blocks away; '
+                    'cooling down 30s'
+                )
+        else:
+            ctx.failed_drops.pop(fkey, None)
+    after = inventory_counts(bot)
+    diff = inventory_diff(before, after)
+    gained = {k[1:]: v for k, v in diff.items() if k.startswith('-')}
+    if gained:
+        ctx.logger.log(f'[pickup] collected: {gained}')
+    else:
+        ctx.logger.log('[pickup] no inventory change from drop collection')
+    return None
+
+
+def replant_saplings(ctx):
+    """Immediately plant any saplings in inventory at a valid grow spot.
+    Returns interruption reason string or None.
+    """
+    bot = ctx.bot
+    planted_this_call = 0
+    while not ctx.disconnected and not ctx.dead and planted_this_call < 24:
+        r = interrupt_reason(ctx, check_time=True)
+        if r:
+            ctx.logger.log(f'[replant] interrupted ({r}) after planting {planted_this_call}')
+            return r
+        saplings = sapling_items(bot)
+        if not saplings:
+            if planted_this_call:
+                ctx.logger.log(f'[replant] done; planted {planted_this_call} sapling(s)')
+            return None
+        item_name = sorted(saplings.keys())[0]
+        if planted_this_call == 0:
+            ctx.logger.log(f'[replant] saplings in inventory: {saplings}')
+        spots = None
+        for radius in (26.0, 42.0):
+            raw = json_call(FIND_PLANT_SPOTS_JS, bot, Vec3, radius, 80, timeout=15)
+            if isinstance(raw, dict):
+                ctx.logger.log(f'[replant] find spots error: {raw.get("error")}')
+                break
+            if isinstance(raw, list) and raw:
+                spots = raw
+                break
+        if not spots:
+            ctx.logger.log(
+                f'[replant] no valid grow spot found near {fmt_pos(bot_pos(bot))} '
+                f'for {item_name}; leaving saplings in inventory'
+            )
+            return None
+        ctx.logger.log(
+            f'[replant] found {len(spots)} grow spot(s) within range; trying {item_name} x{saplings[item_name]}'
+        )
+        placed = False
+        for spot in spots[:10]:
+            r = interrupt_reason(ctx, check_time=True)
+            if r:
+                return r
+            try:
+                gx = int(spot['x']); gy = int(spot['y']); gz = int(spot['z'])
+                sx = int(spot['stand'][0]); sy = int(spot['stand'][1]); sz = int(spot['stand'][2])
+                ground_name = str(spot.get('ground', '?'))
+            except Exception:
+                continue
+            if not within_home(ctx, gx + 0.5, gz + 0.5, HOME_LIMIT - 2.0):
+                continue
+            # Re-validate just before walking there.
+            above = block_name(safe_block_at(bot, gx, gy + 1, gz))
+            if above not in ('air', 'cave_air', 'void_air', 'short_grass', 'grass', 'tall_grass', 'fern', 'large_fern', 'snow'):
+                continue
+            res = navigate_to(
+                ctx, sx, sy, sz, goal_range=1.1, timeout=10.0, allow_doors=True,
+                abort_check=make_abort_check(ctx, True), label='replant_spot'
+            )
+            if res[0] == 'interrupted':
+                return res[1]
+            if res[0] != 'ok':
+                ctx.logger.log(f'[replant] could not reach stand {sx,sy,sz} for spot {gx,gy,gz}')
+                continue
+            r = interrupt_reason(ctx, check_time=True)
+            if r:
+                return r
+            before_cnt = sapling_items(bot).get(item_name, 0)
+            pres = json_call(PLACE_SAPLING_JS, bot, Vec3, gx, gy, gz, item_name, timeout=10)
+            if pres.get('ok'):
+                placed_block = block_name(safe_block_at(bot, gx, gy + 1, gz))
+                after_cnt = sapling_items(bot).get(item_name, 0)
+                if placed_block in (None, 'air', 'cave_air', 'void_air') and after_cnt >= before_cnt:
+                    ctx.logger.log(
+                        f'[replant] placeBlock reported ok but block above is {placed_block!r} '
+                        f'and inventory stayed {before_cnt} at ({gx},{gy},{gz})'
+                    )
+                    continue
+                ctx.saplings_planted += 1
+                planted_this_call += 1
+                ctx.logger.log(
+                    f'[replant] planted {item_name} at ({gx},{gy+1},{gz}) on {ground_name} '
+                    f'stand=({sx},{sy},{sz}); placed_block={placed_block} '
+                    f'inventory {before_cnt}->{after_cnt} total_planted={ctx.saplings_planted}'
+                )
+                placed = True
+                break
+            ctx.logger.log(
+                f'[replant] place FAILED for {item_name} at ({gx},{gy+1},{gz}) '
+                f'on {ground_name}: {pres.get("error")}'
+            )
+        if not placed:
+            ctx.logger.log(
+                f'[replant] unable to place {item_name} at any of {min(len(spots), 10)} spots; stopping replant'
+            )
+            return None
+    return None
+
+
+def within_reach(ctx, x, y, z):
+    pos = bot_pos(ctx.bot)
+    if pos is None:
+        return False
+    eye = (pos[0], pos[1] + 1.62, pos[2])
+    target = (x + 0.5, y + 0.5, z + 0.5)
+    return dist3d(eye, target) <= 4.35
+
+
+def find_nearest_tree(ctx):
+    bot = ctx.bot
+    pos = bot_pos(bot)
+    if pos is None:
+        return None
+    coords = find_block_coords(ctx, 'logs', TREE_SEARCH_RADIUS, 240)
+    if not coords:
+        return None
+    now = time.time()
+    candidates = []
+    for c in coords:
+        retry_after = ctx.failed_trees.get(c)
+        if retry_after is not None:
+            if now < retry_after:
+                continue
+            ctx.failed_trees.pop(c, None)
+        if not within_home(ctx, c[0] + 0.5, c[2] + 0.5, HOME_LIMIT - 2.0):
+            continue
+        d = dist3d((c[0] + 0.5, c[1] + 0.5, c[2] + 0.5), pos)
+        candidates.append((d, c))
+    candidates.sort(key=lambda item: item[0])
+    checked_surface = 0
+    for d, c in candidates:
+        block = safe_block_at(bot, *c)
+        if block_name(block) in (None, 'air', 'cave_air', 'void_air'):
+            continue
+        # Only surface trees: reject logs well below the column surface.
+        if checked_surface < 8:
+            checked_surface += 1
+            surf = surface_at(ctx, c[0], c[2])
+            if surf.get('ok') and c[1] < int(surf['y']) - 1:
+                continue
+        return c
+    return None
+
+
+def dig_tree_part(ctx, coord, expect_log, max_ms):
+    """Returns 'dug', 'gone', 'unreachable', 'failed', or an interruption reason."""
+    bot = ctx.bot
+    r = interrupt_reason(ctx, check_time=True)
+    if r:
+        return r
+    x, y, z = coord
+    block = safe_block_at(bot, x, y, z)
+    n = block_name(block)
+    if n in (None, 'air', 'cave_air', 'void_air'):
+        return 'gone'
+    if expect_log:
+        ok_name = ('_log' in n or '_wood' in n or '_stem' in n or '_hyphae' in n or n == 'mangrove_roots')
+    else:
+        ok_name = (n == 'leaves' or n.endswith('_leaves'))
+    if not ok_name:
+        return 'gone'
+    if not within_reach(ctx, x, y, z):
+        # First let the pathfinder try to find elevated terrain/leaves near the
+        # block's height, then fall back to standing directly below it.
+        res = navigate_to(
+            ctx, x, y, z, goal_range=2.4, timeout=7.0, allow_doors=True,
+            xz_only=False, abort_check=make_abort_check(ctx, True),
+            label='tree_part'
+        )
+        if res[0] == 'interrupted':
+            return res[1]
+        if not within_reach(ctx, x, y, z):
+            res = navigate_to(
+                ctx, x, y, z, goal_range=2.0, timeout=8.0, allow_doors=True,
+                xz_only=True, abort_check=make_abort_check(ctx, True),
+                label='tree_part_xz'
+            )
+            if res[0] == 'interrupted':
+                return res[1]
+        if not within_reach(ctx, x, y, z):
+            return 'unreachable'
+    r = interrupt_reason(ctx, check_time=True)
+    if r:
+        return r
+    res = json_call(DIG_JS, bot, Vec3, x, y, z, max_ms, timeout=(max_ms / 1000.0) + 5.0)
+    if res.get('ok'):
+        return 'dug'
+    if res.get('gone'):
+        return 'gone'
+    ctx.logger.log(
+        f'[dig] FAILED at ({x},{y},{z}) {n}: {res.get("error")} '
+        f'pos={fmt_pos(bot_pos(bot))} reach={within_reach(ctx, x, y, z)}'
+    )
+    return 'failed'
+
+
+def harvest_tree(ctx, tree_coord):
+    """Chop a tree, collect wood and saplings, and immediately replant saplings.
+    Returns interruption reason string or None.
+    """
+    bot = ctx.bot
+    tx, ty, tz = tree_coord
+    ctx.tree_count += 1
+    inv_before = inventory_counts(bot)
+    ctx.logger.log(
+        f'[tree] #{ctx.tree_count} start at ({tx},{ty},{tz}) pos={fmt_pos(bot_pos(bot))} '
+        f'{env_brief(read_env(ctx))}'
+    )
+    parts = json_call(TREE_PARTS_JS, bot, Vec3, tx, ty, tz, timeout=12)
+    if not parts.get('ok'):
+        ctx.logger.log(f'[tree] parts FAILED: {parts.get("error")}; marking cooldown')
+        ctx.failed_trees[tree_coord] = time.time() + FAILED_TREE_COOLDOWN
+        return None
+    logs = [tuple(p) for p in (parts.get('logs') or [])]
+    leaves = [tuple(p) for p in (parts.get('leaves') or [])]
+    ctx.logger.log(f'[tree] parts: logs={len(logs)} leaves_in_scan={len(leaves)}')
+    equip = json_call(EQUIP_JS, bot, '*_axe', timeout=6)
+    if equip.get('ok'):
+        ctx.logger.log(f'[tree] equipped axe: {equip.get("name")}')
+    else:
+        ctx.logger.log(f'[tree] no axe available ({equip.get("error")}); using hand')
+    start_pos = bot_pos(bot)
+    if start_pos is None:
+        start_pos = (tx + 0.5, ty + 0.5, tz + 0.5)
+    logs.sort(key=lambda c: (
+        dist3d((c[0] + 0.5, c[1] + 0.5, c[2] + 0.5), start_pos), c[1]
+    ))
+
+    def mark_tree_cooldown(seconds):
+        until = time.time() + seconds
+        for lc in logs:
+            ctx.failed_trees[lc] = until
+        ctx.failed_trees[tree_coord] = until
+
+    chopped = 0
+    failed = 0
+    unreachable = 0
+    for idx, c in enumerate(logs[:MAX_LOGS_PER_TREE]):
+        if idx > 0 and idx % 3 == 0:
+            r = interrupt_reason(ctx, check_time=True)
+            if r:
+                ctx.logger.log(
+                    f'[tree] interrupted ({r}) after logs {chopped}/{len(logs)}'
+                )
+                mark_tree_cooldown(15.0)
+                return r
+        outcome = dig_tree_part(ctx, c, True, 12000)
+        if outcome == 'dug':
+            chopped += 1
+            ctx.logs_chopped += 1
+            ctx.logger.log(f'[chop] log {chopped}/{len(logs)} dug at {c}')
+        elif outcome == 'unreachable':
+            unreachable += 1
+            ctx.logger.log(f'[chop] log unreachable at {c} from {fmt_pos(bot_pos(bot))}')
+        elif outcome == 'failed':
+            failed += 1
+        elif outcome in ('creeper', 'night', 'storm', 'dark', 'disconnect'):
+            ctx.logger.log(f'[tree] interrupted ({outcome}) during logs ({chopped} chopped)')
+            mark_tree_cooldown(15.0)
+            return outcome
+    ctx.logger.log(
+        f'[chop] logs summary: chopped={chopped} failed={failed} unreachable={unreachable} '
+        f'of {len(logs)}'
+    )
+    if chopped < len(logs):
+        # Cooldown every log still in this tree so it is not re-selected
+        # repeatedly as a fresh tree via its neighboring log blocks.
+        mark_tree_cooldown(FAILED_TREE_COOLDOWN)
+    elif logs:
+        for lc in logs:
+            ctx.failed_trees.pop(lc, None)
+        ctx.failed_trees.pop(tree_coord, None)
+
+    # Collect wood drops promptly before leaves so they do not despawn.
+    time.sleep(0.25)
+    r = collect_drops(ctx, center=(tx + 0.5, ty + 0.5, tz + 0.5), radius=DROP_COLLECT_RADIUS)
+    if r:
+        return r
+
+    # Break some leaves to obtain saplings (and clean canopy).
+    leaves.sort(key=lambda c: (dist3d((c[0] + 0.5, c[1] + 0.5, c[2] + 0.5),
+                                       (tx + 0.5, ty + 0.5, tz + 0.5)), c[1]))
+    leaves_dug = 0
+    leaves_skipped = 0
+    for idx, c in enumerate(leaves):
+        if leaves_dug >= MAX_LEAVES_PER_TREE:
+            break
+        if idx > 0 and idx % 2 == 0:
+            r = interrupt_reason(ctx, check_time=True)
+            if r:
+                ctx.logger.log(
+                    f'[tree] interrupted ({r}) during leaves ({leaves_dug} dug, {len(logs)} logs chopped)'
+                )
+                if chopped:
+                    ctx.failed_trees[tree_coord] = time.time() + 20.0
+                return r
+        check = block_name(safe_block_at(bot, *c))
+        if check not in (None,) and not (check == 'leaves' or check.endswith('_leaves')):
+            continue
+        outcome = dig_tree_part(ctx, c, False, 6000)
+        if outcome == 'dug':
+            leaves_dug += 1
+        elif outcome == 'unreachable':
+            leaves_skipped += 1
+        elif outcome == 'failed':
+            leaves_skipped += 1
+        elif outcome in ('creeper', 'night', 'storm', 'dark', 'disconnect'):
+            ctx.logger.log(f'[tree] interrupted ({outcome}) during leaves ({leaves_dug} dug)')
+            ctx.failed_trees[tree_coord] = time.time() + 20.0
+            return outcome
+    ctx.logger.log(f'[leaves] dug={leaves_dug} skipped={leaves_skipped} scanned={len(leaves)}')
+    time.sleep(0.25)
+    r = collect_drops(ctx, center=(tx + 0.5, ty + 0.5, tz + 0.5), radius=DROP_COLLECT_RADIUS + 2.0)
+    if r:
+        return r
+    r = replant_saplings(ctx)
+    if r:
+        return r
+    inv_after = inventory_counts(bot)
+    diff = inventory_diff(inv_before, inv_after)
+    gained = {k[1:]: v for k, v in diff.items() if k.startswith('-')}
+    ctx.logger.log(
+        f'[tree] #{ctx.tree_count} done at ({tx},{ty},{tz}): logs={chopped}/{len(logs)} '
+        f'leaves={leaves_dug} gained={gained} inventory_saplings={sapling_items(bot)}'
+    )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Daytime behavior, home/hide/sleep sequences
+# ---------------------------------------------------------------------------
+def choose_wander_target(ctx):
+    bot = ctx.bot
+    pos = bot_pos(bot)
+    if pos is None or ctx.spawn_point is None:
+        return None
+    sx, sy, sz = ctx.spawn_point
+    px, pz = pos[0], pos[2]
+    for _ in range(70):
+        if random.random() < 0.35:
+            # Occasionally head for a random spot in the wider home area.
+            angle = random.uniform(0, 2 * math.pi)
+            radius = random.uniform(MIN_TARGET_DISTANCE, WANDER_RADIUS)
+            x = sx + math.cos(angle) * radius
+            z = sz + math.sin(angle) * radius
+        else:
+            # Mostly wander locally from the current position to keep routes
+            # short and avoid crossing the whole home radius repeatedly.
+            angle = random.uniform(0, 2 * math.pi)
+            radius = random.uniform(MIN_TARGET_DISTANCE, 55.0)
+            x = px + math.cos(angle) * radius
+            z = pz + math.sin(angle) * radius
+        if dist2d(x, z, px, pz) > 75.0:
+            continue
+        if not within_home(ctx, x, z, HOME_LIMIT - 4.0):
+            continue
+        surf = surface_at(ctx, x, z)
+        if not surf.get('ok'):
+            continue
+        gy = int(surf['y'])
+        if abs(gy - pos[1]) > 38:
+            continue
+        above = str(surf.get('above') or '')
+        above2 = str(surf.get('above2') or '')
+        if is_water_name(above) or is_water_name(above2):
+            continue
+        if above and above not in ('air', 'cave_air', 'void_air', 'short_grass', 'grass', 'tall_grass', 'fern', 'large_fern', 'snow'):
+            # Don't aim inside solids/leaves; surface scan already mostly avoids this.
+            continue
+        return (float(x), float(gy + 1), float(z), surf)
+    # Fallback: try small offsets around the current position while respecting home.
+    for dx, dz in ((6, 0), (-6, 0), (0, 6), (0, -6), (4, 4), (-4, -4), (8, 3), (-8, -3)):
+        tx, tz = px + dx, pz + dz
+        if not within_home(ctx, tx, tz, HOME_LIMIT - 4.0):
+            continue
+        surf = surface_at(ctx, tx, tz)
+        if surf.get('ok'):
+            return (float(tx), float(int(surf['y']) + 1), float(tz), surf)
+    return None
+
+
+def _nearby_drops(ctx, center, radius):
+    raw = json_call(ITEM_DROPS_JS, ctx.bot)
+    if not isinstance(raw, list) or not raw:
+        return []
+    now = time.time()
+    out = []
+    for e in raw:
+        try:
+            ep = (float(e['x']), float(e['y']), float(e['z']))
+        except Exception:
+            continue
+        eid = e.get('id')
+        fkey = ('id', eid) if eid is not None else ('pos', round(ep[0], 1), round(ep[1], 1), round(ep[2], 1))
+        if now < ctx.failed_drops.get(fkey, 0.0):
+            continue
+        if dist3d(ep, center) <= radius:
+            out.append(e)
+    return out
+
+
+def has_daytime_work(ctx):
+    now = time.time()
+    if sapling_items(ctx.bot) and now >= getattr(ctx, 'replant_cooldown_until', 0.0):
+        return True
+    pos = bot_pos(ctx.bot)
+    if pos is not None and _nearby_drops(ctx, pos, 12.0):
+        return True
+    if find_nearest_tree(ctx) is not None:
+        return True
+    return False
+
+
+def handle_daytime_tasks(ctx):
+    """Returns (handled_bool, interruption_reason_or_None)."""
+    now = time.time()
+    if sapling_items(ctx.bot) and now >= getattr(ctx, 'replant_cooldown_until', 0.0):
+        before = sapling_items(ctx.bot)
+        r = replant_saplings(ctx)
+        if r:
+            return True, r
+        remain = sapling_items(ctx.bot)
+        if remain:
+            ctx.replant_cooldown_until = time.time() + 15.0
+            ctx.logger.log(
+                f'[replant] saplings still held after attempt ({before} -> {remain}); '
+                f'cooldown 15s before next replant scan'
+            )
+        return True, None
+    pos = bot_pos(ctx.bot)
+    if pos is not None and _nearby_drops(ctx, pos, 12.0):
+        r = collect_drops(ctx, center=pos, radius=12.0)
+        if r:
+            return True, r
+        return True, None
+    tree = find_nearest_tree(ctx)
+    if tree is not None:
+        r = harvest_tree(ctx, tree)
+        if r:
+            return True, r
+        return True, None
+    return False, None
+
+
+def do_wander(ctx):
+    bot = ctx.bot
+    ctx.logger.log(f'[mode] WANDER start at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}')
+    ctx.replant_cooldown_until = 0.0
+    next_scan = 0.0
+    nav_scan = [0.0]
+    while not ctx.disconnected and not ctx.dead:
+        r = interrupt_reason(ctx, check_time=True)
+        if r:
+            ctx.logger.log(f'[wander] interrupted by {r} at {fmt_pos(bot_pos(bot))}')
+            return r
+        if bot_in_water(ctx):
+            recover_from_water(ctx)
+            continue
+        now = time.time()
+        if now >= next_scan:
+            next_scan = now + 0.8
+            update_position_tracking(ctx)
+            under, surf = is_underground(ctx)
+            if under:
+                er = escape_from_tunnel(ctx)
+                if er[0] == 'interrupted':
+                    return er[1]
+                continue
+            handled, reason = handle_daytime_tasks(ctx)
+            if reason:
+                ctx.logger.log(f'[wander] task interrupted by {reason}')
+                return reason
+            if handled:
+                next_scan = 0.0
+                continue
+
+        target = choose_wander_target(ctx)
+        if target is None:
+            ctx.logger.log('[wander] could NOT choose a valid surface target; waiting')
+            time.sleep(0.8)
+            continue
+        tx, ty, tz, surf = target
+        ctx.logger.log(
+            f'[wander] target=({tx:.1f},{ty:.1f},{tz:.1f}) ground={surf.get("name")} '
+            f'home_dist={home_dist(ctx, tx, tz):.1f} pos={fmt_pos(bot_pos(bot))}'
+        )
+
+        def nav_abort():
+            r2 = interrupt_reason(ctx, check_time=True)
+            if r2:
+                return r2
+            if bot_in_water(ctx):
+                return 'water'
+            tnow = time.time()
+            if tnow >= nav_scan[0]:
+                nav_scan[0] = tnow + 0.9
+                under2, _ = is_underground(ctx)
+                if under2:
+                    return 'tunnel'
+                if has_daytime_work(ctx):
+                    return 'task'
+            return None
+
+        res = navigate_to(
+            ctx, tx, ty, tz, goal_range=2.3, timeout=18.0, allow_doors=True,
+            abort_check=nav_abort, label='wander'
+        )
+        if res[0] == 'ok':
+            ctx.logger.log(
+                f'[wander] arrived near target at {fmt_pos(bot_pos(bot))} '
+                f'home_dist={home_dist(ctx, bot_pos(bot)[0], bot_pos(bot)[2]):.1f}'
+            )
+            continue
+        if res[0] == 'interrupted':
+            reason = res[1]
+            if reason == 'task':
+                next_scan = 0.0
+                continue
+            if reason == 'water':
+                recover_from_water(ctx)
+                continue
+            if reason == 'tunnel':
+                er = escape_from_tunnel(ctx)
+                if er[0] == 'interrupted':
+                    return er[1]
+                continue
+            ctx.logger.log(f'[wander] navigation interrupted by {reason}')
+            return reason
+        ctx.logger.log(f'[wander] target unreachable/failed ({res[1]}); choosing another')
+        time.sleep(0.2)
+    return 'disconnect'
+
+
+def do_return_sequence(ctx):
+    bot = ctx.bot
+    ctx.logger.log(f'[mode] RETURN start at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}')
+    if not ctx.spoken_done_episode:
+        bot_chat(ctx, "I'm done working for the day. Returning to spawn.")
+        ctx.spoken_done_episode = True
+    else:
+        ctx.logger.log('[return] done-working chat already sent for this episode')
+
+    abort_no_time = make_abort_check(ctx, check_time=False)
+    # 1. Walk to spawn location.
+    if ctx.spawn_point is not None:
+        sx, sy, sz = ctx.spawn_point
+        pos = bot_pos(bot)
+        if pos is None or dist2d(pos[0], pos[2], sx, sz) > 2.5:
+            ctx.logger.log(f'[return] walking to spawn at {fmt_pos(ctx.spawn_point)}')
+            res = navigate_to(
+                ctx, sx, sy, sz, goal_range=2.5, timeout=45.0, allow_doors=True,
+                abort_check=abort_no_time, label='return_spawn'
+            )
+            if res[0] == 'interrupted':
+                return res[1]
+            if res[0] != 'ok':
+                ctx.logger.log(
+                    f'[return] could not reach spawn cleanly at {fmt_pos(bot_pos(bot))}; '
+                    'continuing to chest/bed attempt'
+                )
+        else:
+            ctx.logger.log(f'[return] already at spawn area {fmt_pos(pos)}')
+    else:
+        ctx.logger.log('[return] no spawn point recorded; skipping spawn walk')
+
+    close_opened_doors(ctx, force=True)
+
+    # 2. Store everything in nearest chest and announce chest contents.
+    r = store_inventory_in_chest(ctx)
+    if r:
+        return r
+
+    # 3. Go to bed approximately at spawn and sleep through night.
+    bed = ensure_bed(ctx, 64.0)
+    if bed is None:
+        ctx.logger.log('[return] no bed available near spawn; cannot sleep')
+        bot_chat(ctx, "I couldn't find my bed near spawn to sleep.")
+        return 'bed_missing'
+    pos = bot_pos(bot)
+    if pos is None or dist3d(pos, (bed[0] + 0.5, bed[1], bed[2] + 0.5)) > 4.0:
+        res = navigate_to(
+            ctx, bed[0], bed[1], bed[2], goal_range=1.8, timeout=20.0,
+            allow_doors=True, abort_check=abort_no_time, label='return_bed'
+        )
+        if res[0] == 'interrupted':
+            return res[1]
+        if res[0] != 'ok':
+            ctx.logger.log(f'[return] bed navigation failed at {fmt_pos(bot_pos(bot))}')
+    window = wait_for_sleep_window(ctx)
+    if window in ('creeper', 'disconnect'):
+        return window
+    if window == 'weather_clear':
+        return 'weather_clear'
+    if window == 'timeout':
+        ctx.logger.log('[return] timed out waiting for sleep window')
+        return 'sleep_denied'
+    ok, err, coord = attempt_sleep(ctx)
+    if not ok:
+        if err and err.startswith('interrupted:'):
+            return err.split(':', 1)[1]
+        ctx.logger.log(f'[return] sleep denied: {err}')
+        return 'sleep_denied'
+    wake = wait_through_night(ctx)
+    if wake == 'morning':
+        morning_routine(ctx)
+        return 'slept'
+    if wake == 'disconnect':
+        return 'disconnect'
+    ctx.logger.log(f'[return] woke early ({wake}); returning to main loop')
+    return 'sleep_denied'
+
+
+def do_hide(ctx):
+    bot = ctx.bot
+    ctx.logger.log(
+        f'[mode] HIDE start at {fmt_pos(bot_pos(bot))} after_return_hide={ctx.after_return_hide} '
+        f'{env_brief(read_env(ctx))}'
+    )
+    bot_chat(ctx, "It's too dark outside and I can't sleep yet. Waiting at spawn.")
+    abort_no_time = make_abort_check(ctx, check_time=False)
+    if ctx.spawn_point is not None:
+        sx, sy, sz = ctx.spawn_point
+        pos = bot_pos(bot)
+        if pos is None or dist2d(pos[0], pos[2], sx, sz) > 2.5:
+            res = navigate_to(
+                ctx, sx, sy, sz, goal_range=2.5, timeout=35.0, allow_doors=True,
+                abort_check=abort_no_time, label='hide_spawn'
+            )
+            if res[0] == 'interrupted':
+                return res[1]
+            if res[0] != 'ok':
+                ctx.logger.log(
+                    f'[hide] could not reach spawn cleanly at {fmt_pos(bot_pos(bot))}'
+                )
+    close_opened_doors(ctx, force=True)
+    start = time.time()
+    last_log = 0.0
+    last_sleep_try = 0.0
+    while not ctx.disconnected and not ctx.dead:
+        r = interrupt_reason(ctx, check_time=False)
+        if r:
+            ctx.logger.log(f'[hide] interrupted by {r}')
+            return r
+        env = read_env(ctx)
+        now = time.time()
+        if ctx.after_return_hide:
+            if env['sleep_ok']:
+                if now - last_sleep_try >= 4.0:
+                    last_sleep_try = now
+                    ok, err, coord = attempt_sleep(ctx)
+                    if ok:
+                        wake = wait_through_night(ctx)
+                        if wake == 'morning':
+                            morning_routine(ctx)
+                            return 'slept'
+                        if wake == 'disconnect':
+                            return 'disconnect'
+                        ctx.logger.log(f'[hide] woke early ({wake}); still hiding/waiting')
+                    else:
+                        if err and err.startswith('interrupted:'):
+                            return err.split(':', 1)[1]
+                        ctx.logger.log(f'[hide] sleep attempt denied: {err}')
+                    # Return to the spawn hiding spot between sleep attempts.
+                    if ctx.spawn_point is not None and not ctx.disconnected and not ctx.dead:
+                        sx, sy, sz = ctx.spawn_point
+                        pnow = bot_pos(bot)
+                        if pnow is None or dist2d(pnow[0], pnow[2], sx, sz) > 2.8:
+                            rres = navigate_to(
+                                ctx, sx, sy, sz, goal_range=2.5, timeout=30.0,
+                                allow_doors=True, abort_check=abort_no_time,
+                                label='hide_spawn_again'
+                            )
+                            if rres[0] == 'interrupted':
+                                return rres[1]
+                            close_opened_doors(ctx, force=True)
+            elif (not env['return_time']) and (not env['too_dark']) and (not env['storm']):
+                ctx.logger.log(
+                    f'[hide] daylight/weather better after {now - start:.1f}s; resuming'
+                )
+                bot_chat(ctx, "Morning is here. Heading back out to wander and chop trees.")
+                ctx.spoken_done_episode = False
+                ctx.after_return_hide = False
+                ctx.replant_cooldown_until = 0.0
+                return 'resume'
+        else:
+            if env['return_time'] or env['sleep_ok'] or env['storm']:
+                ctx.logger.log(
+                    f'[hide] sleep/return now possible after {now - start:.1f}s; '
+                    f'{env_brief(env)}'
+                )
+                return 'return'
+            if (not env['too_dark']) and (not env['storm']) and (not env['return_time']):
+                ctx.logger.log(
+                    f'[hide] weather/light improved after {now - start:.1f}s; resuming work'
+                )
+                bot_chat(ctx, "The weather looks better. Back to wandering.")
+                ctx.spoken_done_episode = False
+                ctx.after_return_hide = False
+                ctx.replant_cooldown_until = 0.0
+                return 'resume'
+        if now - last_log >= 10.0:
+            ctx.logger.log(
+                f'[hide] waiting at spawn elapsed={now - start:.1f}s '
+                f'pos={fmt_pos(bot_pos(bot))} {env_brief(env)}'
+            )
+            last_log = now
+        time.sleep(0.4)
+    return 'disconnect'
+
+
+# ---------------------------------------------------------------------------
+# Bot session and event wiring
+# ---------------------------------------------------------------------------
+def event_field(evt, name, default=None):
+    if isinstance(evt, dict):
+        return evt.get(name, default)
+    for accessor in (lambda: getattr(evt, name), lambda: evt[name]):
+        try:
+            val = accessor()
+            if val is not None:
+                return val
+        except Exception:
+            pass
+    return default
+
+
+def log_inventory_snapshot(ctx, label='inventory'):
+    counts = inventory_counts(ctx.bot)
+    if counts:
+        ctx.logger.log(f'[{label}] ' + ', '.join(f'{k} x{v}' for k, v in sorted(counts.items())))
+    else:
+        ctx.logger.log(f'[{label}] empty')
+
+
+def run_bot(logger, session_number, shared):
+    logger.section(f'BradLumberjackV1 session {session_number} start')
+    bot = mineflayer.createBot({
+        'host': HOST,
+        'port': PORT,
+        'username': USERNAME,
+        'auth': AUTH,
+        'profilesFolder': PROFILES_FOLDER,
+        'respawn': True,
+    })
+    ctx = BotContext(logger, shared)
+    ctx.bot = bot
+    ctx.session_number = session_number
+    spawned = threading.Event()
+    disconnected = threading.Event()
+
+    try:
+        bot.loadPlugin(pathfinder.pathfinder)
+    except Exception as exc:
+        logger.log(f'[startup] loadPlugin(pathfinder) error: {js_error_message(exc)}')
+
+    @On(bot, 'login')
+    def on_login(*args):
+        logger.log(f'[event] login session={session_number}')
+
+    @On(bot, 'spawn')
+    def on_spawn(*args):
+        ctx.spawn_count += 1
+        ctx.dead = False
+        pos = bot_pos(bot)
+        if pos is not None and ctx.spawn_point is None:
+            ctx.spawn_point = pos
+            ctx.shared['spawn_point'] = pos
+            logger.log(
+                f'[event] first spawn #{ctx.spawn_count} at {fmt_pos(pos)} '
+                f'{env_brief(read_env(ctx))}'
+            )
+        else:
+            logger.log(
+                f'[event] spawn #{ctx.spawn_count} at {fmt_pos(pos)} '
+                f'{env_brief(read_env(ctx))}'
+            )
+        spawned.set()
+
+    @On(bot, 'respawn')
+    def on_respawn(*args):
+        logger.log(f'[event] respawn packet at {fmt_pos(bot_pos(bot))} deaths={ctx.death_count}')
+
+    @On(bot, 'death')
+    def on_death(*args):
+        ctx.dead = True
+        ctx.death_count += 1
+        stop_pathfinder_raw(bot)
+        stop_movement(bot)
+        logger.log(
+            f'[event] death #{ctx.death_count} at {fmt_pos(bot_pos(bot))} '
+            f'{env_brief(read_env(ctx))}'
+        )
+
+    @On(bot, 'sleep')
+    def on_sleep(*args):
+        logger.log(f'[event] sleep at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}')
+
+    @On(bot, 'wake')
+    def on_wake(*args):
+        logger.log(f'[event] wake at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}')
+
+    @On(bot, 'spawnReset')
+    def on_spawn_reset(*args):
+        logger.log('[event] spawnReset (bed unavailable/reset)')
+
+    @On(bot, 'messagestr')
+    def on_messagestr(*args):
+        try:
+            msg = str(args[0]) if args else ''
+        except Exception:
+            msg = ''
+        if not msg:
+            return
+        ctx.last_messagestr = msg
+        low = msg.lower()
+        if any(k in low for k in ('sleep', 'bed', 'monster', 'spawn', 'chest', 'error', 'waypoint', 'teleport')):
+            ctx.last_game_info = msg
+        # Log chat/game messages (trim very long ones).
+        logger.log(f'[chat] <= {msg[:300]}')
+
+    @On(bot, 'path_update')
+    def on_path_update(*args):
+        try:
+            evt = args[0] if args else None
+            status = event_field(evt, 'status', None)
+            if status is None:
+                return
+            status_str = str(status)
+            ctx.path_status = status_str
+            ctx.path_status_time = time.time()
+            if status_str == 'goal_reached':
+                ctx.goal_reached_time = time.time()
+            if status_str in ('noPath', 'timeout', 'goal_reached', 'partial'):
+                logger.log(f'[pathfinder] status={status_str} pos={fmt_pos(bot_pos(bot))}')
+        except Exception as exc:
+            logger.log(f'[pathfinder] path_update handler error: {exc}')
+
+    @On(bot, 'kicked')
+    def on_kicked(*args):
+        logger.log(f'[event] kicked: {args}')
+
+    @On(bot, 'error')
+    def on_error(*args):
+        logger.log(f'[event] error: {args}')
+
+    @On(bot, 'end')
+    def on_end(*args):
+        ctx.disconnected = True
+        disconnected.set()
+        logger.log(f'[event] disconnected/end: {args}')
+
+    logger.log(f'[startup] connecting {HOST}:{PORT} as {USERNAME} profiles={PROFILES_FOLDER}')
+
+    try:
+        wait_start = time.time()
+        while not disconnected.is_set() and not spawned.wait(0.5):
+            if time.time() - wait_start > 90.0:
+                logger.log('[startup] timed out waiting 90s for spawn; closing session')
+                ctx.disconnected = True
+                return
+        if disconnected.is_set():
+            return
+        setup_pathfinder(ctx)
+        logger.log(f'[session] connected at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}')
+        log_inventory_snapshot(ctx, 'inventory-start')
+
+        if not ctx.first_login_chatted:
+            bot_chat(ctx, "Hello! I'm online and heading out to wander and chop trees.")
+            ctx.first_login_chatted = True
+        ensure_bed(ctx, 64.0)
+        ensure_chest(ctx, 64.0)
+        update_position_tracking(ctx)
+
+        mode = 'WANDER'
+        while not disconnected.is_set():
+            if ctx.dead:
+                logger.log('[main] waiting for respawn...')
+                while ctx.dead and not disconnected.is_set():
+                    time.sleep(0.4)
+                if disconnected.is_set():
+                    break
+                logger.log(
+                    f'[main] respawned at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}'
+                )
+                mode = 'WANDER'
+                ctx.spoken_done_episode = False
+                ctx.after_return_hide = False
+                stop_movement(bot)
+                continue
+
+            env = read_env(ctx)
+            creep = nearest_creeper(ctx)
+            if creep is not None and creep[0] <= CREEPER_DETECT_RADIUS:
+                logger.log(
+                    f'[main] creeper detected dist={creep[0]:.1f} in mode={mode}; '
+                    f'pos={fmt_pos(creep[2])}'
+                )
+                flee_creepers(ctx)
+                if disconnected.is_set() or ctx.dead:
+                    continue
+                env = read_env(ctx)
+                if ctx.after_return_hide and (env['return_time'] or env['too_dark']):
+                    mode = 'HIDE'
+                elif env['return_time']:
+                    mode = 'RETURN'
+                elif env['too_dark']:
+                    mode = 'HIDE'
+                else:
+                    if ctx.spoken_done_episode:
+                        logger.log('[main] after fleeing, day is clear; resuming work')
+                    mode = 'WANDER'
+                    ctx.spoken_done_episode = False
+                    ctx.after_return_hide = False
+                continue
+
+            if mode == 'WANDER':
+                if env['return_time']:
+                    logger.log(f'[main] return trigger from WANDER: {env_brief(env)}')
+                    mode = 'RETURN'
+                    continue
+                if env['too_dark'] and not env['sleep_ok']:
+                    logger.log(f'[main] hide trigger from WANDER: {env_brief(env)}')
+                    ctx.after_return_hide = False
+                    mode = 'HIDE'
+                    continue
+                reason = do_wander(ctx)
+                if reason in ('creeper', 'disconnect'):
+                    continue
+                if reason == 'storm' or reason == 'night':
+                    ctx.logger.log(f'[main] leaving WANDER due to {reason}')
+                    mode = 'RETURN'
+                elif reason == 'dark':
+                    ctx.logger.log('[main] leaving WANDER due to dark')
+                    ctx.after_return_hide = False
+                    mode = 'HIDE'
+                else:
+                    time.sleep(0.3)
+            elif mode == 'RETURN':
+                result = do_return_sequence(ctx)
+                if result in ('creeper', 'disconnect'):
+                    if result == 'creeper':
+                        continue
+                    break
+                if result == 'slept':
+                    logger.log('[main] slept through night; new day begins')
+                    mode = 'WANDER'
+                elif result == 'weather_clear':
+                    logger.log('[main] weather cleared before sleep; resuming work')
+                    bot_chat(ctx, "The storm passed. Back to wandering.")
+                    ctx.spoken_done_episode = False
+                    ctx.after_return_hide = False
+                    mode = 'WANDER'
+                elif result in ('sleep_denied', 'bed_missing'):
+                    env2 = read_env(ctx)
+                    if env2['too_dark'] or env2['return_time'] or env2['storm']:
+                        logger.log(f'[main] hiding after {result}')
+                        ctx.after_return_hide = True
+                        mode = 'HIDE'
+                    else:
+                        logger.log(f'[main] daylight/clear after {result}; resuming work')
+                        ctx.spoken_done_episode = False
+                        ctx.after_return_hide = False
+                        mode = 'WANDER'
+                else:
+                    time.sleep(0.3)
+            elif mode == 'HIDE':
+                result = do_hide(ctx)
+                if result == 'creeper':
+                    continue
+                if result == 'disconnect':
+                    break
+                if result == 'return':
+                    mode = 'RETURN'
+                elif result == 'slept':
+                    mode = 'WANDER'
+                elif result == 'resume':
+                    mode = 'WANDER'
+                else:
+                    time.sleep(0.3)
+    except Exception as exc:
+        logger.log(f'[run_bot] exception: {exc}\n{traceback.format_exc()}')
+    finally:
+        logger.log('[cleanup] stopping bot session')
+        stop_pathfinder_raw(bot)
+        try:
+            close_opened_doors(ctx, force=True)
+        except Exception:
+            pass
+        stop_movement(bot)
+        try:
+            bot.quit()
+        except Exception as exc:
+            logger.log(f'[cleanup] bot.quit error: {js_error_message(exc)}')
+        log_inventory_snapshot(ctx, 'inventory-session-end')
+        if ctx.opened_doors:
+            logger.log(f'[cleanup] doors still tracked as open: {list(ctx.opened_doors.keys())}')
+        logger.log(f'[cleanup] session {session_number} finished')
+
+
+def main():
+    logger = MissionLogger(LOG_PATH)
+    logger.section(f'BradLumberjackV1 process start {datetime.datetime.now().isoformat()}')
+    shared = {}
+    session = 0
+    while True:
+        session += 1
+        try:
+            run_bot(logger, session, shared)
+        except Exception as exc:
+            logger.log(f'[main] bot session error: {exc}\n{traceback.format_exc()}')
+        logger.log(f'[main] reconnecting in {RECONNECT_DELAY:.0f} seconds...')
+        time.sleep(RECONNECT_DELAY)
+
+
+if __name__ == '__main__':
+    main()
+
+
+
+

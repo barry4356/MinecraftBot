@@ -1,0 +1,2 @@
+python BradWandering.py
+pause
