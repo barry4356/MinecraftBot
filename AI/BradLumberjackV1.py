@@ -9,6 +9,7 @@ import json
 import math
 import os
 import random
+import re
 import threading
 import time
 import traceback
@@ -49,8 +50,12 @@ TREE_SEARCH_RADIUS = 30.0
 LEAF_SEARCH_PAD = 4
 MAX_LOGS_PER_TREE = 120
 MAX_LEAVES_PER_TREE = 36
+MAX_UNREACHABLE_LOGS = 4
+MAX_UNREACHABLE_LEAVES = 6
+MAX_LOG_ABOVE_SURFACE = 5
 DROP_COLLECT_RADIUS = 14.0
-FAILED_TREE_COOLDOWN = 120.0
+FAILED_TREE_COOLDOWN = 600.0
+FAILED_DROP_COOLDOWN = 60.0
 
 CREEPER_DETECT_RADIUS = 14.0
 CREEPER_LOST_DISTANCE = 18.0
@@ -70,6 +75,31 @@ RECONNECT_DELAY = 5.0
 
 WOOD_ITEM_HINTS = ('_log', '_wood', '_planks', '_stem', '_hyphae', 'log', 'planks')
 SAPLING_ITEM_HINTS = ('_sapling', 'sapling', 'propagule', 'azalea')
+
+# Replanting layout: leave room for tree canopies and keep the replanted
+# grove a little away from spawn/bed instead of crowding the doorstep.
+SAPLING_MIN_SPACING = 4.0          # min horizontal gap between saplings/trunks
+SAPLING_MIN_SPAWN_DISTANCE = 18.0  # keep new saplings this far from spawn
+SAPLING_SEARCH_RADII = (32.0, 52.0)
+
+# Varying jibberish replies when someone addresses the bot in chat.
+JIBBERISH_REPLIES = (
+    'erkin-berkin',
+    'flible-flable',
+    'biblydidly!',
+    'snorkle-borkle',
+    'wibble-wobble',
+    'zibble-zabble',
+    'floopy-doopy',
+    'rumbly-tumbly',
+    'jibber-jabber',
+    'mibbly-mobbly!',
+    'bumble-fumble',
+    'skippy-flippy',
+    'tinkle-tonkle',
+    'wacky-flacky',
+)
+BOT_CHAT_ALIASES = ('brad', 'bradlumberjack', 'bradlumberjackv1', 'lumberjack', 'bot')
 
 
 class MissionLogger:
@@ -211,6 +241,24 @@ TREE_PARTS_JS = globalThis.eval("""(function (bot, Vec3, sx, sy, sz) {
       return n === 'mangrove_roots' || /_log$/.test(n) || /_wood$/.test(n) || /_stem$/.test(n) || /_hyphae$/.test(n);
     }
     function isLeaf(n) { n = String(n || ''); return n === 'leaves' || /_leaves$/.test(n); }
+    function isPassable(b) {
+      if (!b) return false;
+      var n = String(b.name || '');
+      if (n === 'air' || n === 'cave_air' || n === 'void_air') return true;
+      if (n === 'short_grass' || n === 'tall_grass' || n === 'grass' || n === 'fern' || n === 'large_fern' ||
+          n === 'dead_bush' || n === 'dandelion' || n === 'poppy' || n === 'snow' || n === 'vine' ||
+          n === 'torch' || n === 'wall_torch' || n.endsWith('_sapling') || n.endsWith('_carpet')) return true;
+      return b.boundingBox === 'empty' && !n.includes('water') && !n.includes('lava');
+    }
+    function isStandSolid(b) {
+      if (!b) return false;
+      var n = String(b.name || '');
+      if (isLeaf(n) || isLog(n)) return false;
+      if (n.includes('water') || n.includes('lava') || n === 'fire' || n === 'soul_fire' ||
+          n === 'cactus' || n === 'magma_block' || n === 'sweet_berry_bush' || n === 'powder_snow') return false;
+      if (n.includes('gate') || n.endsWith('_door')) return false;
+      return b.boundingBox === 'block';
+    }
     function key(p) { return p[0] + ',' + p[1] + ',' + p[2]; }
     var start = bot.blockAt(new Vec3(sx, sy, sz));
     if (!start || !isLog(start.name)) return JSON.stringify({ ok: false, error: 'not a log block' });
@@ -219,15 +267,15 @@ TREE_PARTS_JS = globalThis.eval("""(function (bot, Vec3, sx, sy, sz) {
     var faceDirs = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]];
     var q = [[Math.floor(sx), Math.floor(sy), Math.floor(sz)]];
     var seen = {};
-    var logs = [];
-    while (q.length && logs.length < 120) {
+    var allLogs = [];
+    while (q.length && allLogs.length < 120) {
       var p = q.shift();
       var k = key(p);
       if (seen[k]) continue;
       seen[k] = true;
       var b = bot.blockAt(new Vec3(p[0], p[1], p[2]));
       if (!b || !isLog(b.name)) continue;
-      logs.push(p);
+      allLogs.push(p);
       for (var i = 0; i < faceDirs.length; i++) {
         var d = faceDirs[i];
         q.push([p[0] + d[0], p[1] + d[1], p[2] + d[2]]);
@@ -241,47 +289,103 @@ TREE_PARTS_JS = globalThis.eval("""(function (bot, Vec3, sx, sy, sz) {
         }
       }
     }
-    if (!logs.length) return JSON.stringify({ ok: false, error: 'no logs connected' });
-    var minX = logs[0][0], maxX = logs[0][0], minY = logs[0][1], maxY = logs[0][1], minZ = logs[0][2], maxZ = logs[0][2];
-    for (var li = 0; li < logs.length; li++) {
-      var l = logs[li];
+    if (!allLogs.length) return JSON.stringify({ ok: false, error: 'no logs connected' });
+    var minX = allLogs[0][0], maxX = allLogs[0][0], minY = allLogs[0][1], maxY = allLogs[0][1], minZ = allLogs[0][2], maxZ = allLogs[0][2];
+    for (var li = 0; li < allLogs.length; li++) {
+      var l = allLogs[li];
       minX = Math.min(minX, l[0]); maxX = Math.max(maxX, l[0]);
       minY = Math.min(minY, l[1]); maxY = Math.max(maxY, l[1]);
       minZ = Math.min(minZ, l[2]); maxZ = Math.max(maxZ, l[2]);
     }
+
+    // Cache standable ground feet Y values near the tree/bot elevation so we
+    // only target logs and leaves reachable without pillaring.
+    var botY = bot.entity && bot.entity.position ? Math.floor(bot.entity.position.y) : minY;
+    var baseY = Math.min(minY, botY);
+    var standMinY = baseY - 6;
+    var standMaxY = baseY + 6;
+    var colStandCache = {};
+    function standableFeetInCol(cx, cz) {
+      var ck = cx + ',' + cz;
+      if (colStandCache[ck] !== undefined) return colStandCache[ck];
+      var ys = [];
+      for (var cy = standMinY; cy <= standMaxY; cy++) {
+        if (!isStandSolid(bot.blockAt(new Vec3(cx, cy - 1, cz)))) continue;
+        if (!isPassable(bot.blockAt(new Vec3(cx, cy, cz)))) continue;
+        if (!isPassable(bot.blockAt(new Vec3(cx, cy + 1, cz)))) continue;
+        ys.push(cy);
+      }
+      colStandCache[ck] = ys;
+      return ys;
+    }
+    function canReachFromGround(tx, ty, tz) {
+      var cx = tx + 0.5, cy = ty + 0.5, cz = tz + 0.5;
+      var maxR2 = 4.35 * 4.35;
+      for (var ox = -3; ox <= 3; ox++) {
+        for (var oz = -3; oz <= 3; oz++) {
+          if (ox * ox + oz * oz > 10) continue;
+          var ys = standableFeetInCol(tx + ox, tz + oz);
+          for (var yi = 0; yi < ys.length; yi++) {
+            var eyeY = ys[yi] + 1.62;
+            var ddx = (tx + ox + 0.5) - cx;
+            var ddy = eyeY - cy;
+            var ddz = (tz + oz + 0.5) - cz;
+            if (ddx * ddx + ddy * ddy + ddz * ddz <= maxR2) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    var reachableLogs = [];
+    for (var rl = 0; rl < allLogs.length; rl++) {
+      var lp = allLogs[rl];
+      if (canReachFromGround(lp[0], lp[1], lp[2])) reachableLogs.push(lp);
+    }
+
+    // Scan leaves bottom-up so ground-reachable lower canopy leaves come first,
+    // and only include leaves reachable from nearby standable ground.
     var pad = 4;
     var leaves = [];
     var maxLeaves = 160;
+    var leafMaxY = Math.min(maxY + 6, standMaxY + 6);
     outer:
-    for (var yy = maxY + 6; yy >= minY - 1; yy--) {
+    for (var yy = minY - 1; yy <= leafMaxY; yy++) {
       for (var xx = minX - pad; xx <= maxX + pad; xx++) {
         for (var zz = minZ - pad; zz <= maxZ + pad; zz++) {
           var lb = bot.blockAt(new Vec3(xx, yy, zz));
-          if (lb && isLeaf(lb.name)) {
+          if (lb && isLeaf(lb.name) && canReachFromGround(xx, yy, zz)) {
             leaves.push([xx, yy, zz]);
             if (leaves.length >= maxLeaves) break outer;
           }
         }
       }
     }
-    return JSON.stringify({ ok: true, logs: logs, leaves: leaves });
+    return JSON.stringify({ ok: true, logs: reachableLogs, allLogs: allLogs, leaves: leaves });
   } catch (err) {
     return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
   }
 })""")
 
-FIND_PLANT_SPOTS_JS = globalThis.eval("""(function (bot, Vec3, maxDistance, count) {
+FIND_PLANT_SPOTS_JS = globalThis.eval("""(function (bot, Vec3, maxDistance, count, optionsJson) {
   try {
+    var options = {};
+    if (optionsJson) {
+      try { options = JSON.parse(String(optionsJson)); } catch (e) {}
+    }
+    var minSpacing = Number(options.minSpacing || 0);
+    var minSpawnDist = Number(options.minSpawnDist || 0);
+    var hasSpawn = options.spawnX !== undefined && options.spawnX !== null &&
+                   options.spawnZ !== undefined && options.spawnZ !== null;
+    var spawnX = Number(options.spawnX || 0);
+    var spawnZ = Number(options.spawnZ || 0);
+    var excluded = Array.isArray(options.excluded) ? options.excluded : [];
+
     var groundNames = {
       grass_block: 1, dirt: 1, coarse_dirt: 1, podzol: 1, rooted_dirt: 1,
       moss_block: 1, mud: 1, mycelium: 1
     };
     var badStand = { water: 1, lava: 1, fire: 1, soul_fire: 1 };
-    var found = bot.findBlocks({
-      matching: function (block) { return !!block && !!groundNames[String(block.name)]; },
-      maxDistance: maxDistance,
-      count: 600
-    });
     function airLike(b) {
       if (!b) return false;
       var n = String(b.name || '');
@@ -296,14 +400,122 @@ FIND_PLANT_SPOTS_JS = globalThis.eval("""(function (bot, Vec3, maxDistance, coun
       if (n.includes('gate') || n.endsWith('_door') || n.endsWith('_sign') || n.endsWith('_button')) return false;
       return b.boundingBox === 'block';
     }
+    function isSaplingBlock(b) {
+      if (!b) return false;
+      var n = String(b.name || '').toLowerCase();
+      return n.indexOf('sapling') >= 0 || n.indexOf('propagule') >= 0 || n.indexOf('azalea') >= 0;
+    }
+    function isLogBlock(b) {
+      if (!b) return false;
+      var n = String(b.name || '').toLowerCase();
+      return n === 'mangrove_roots' || /_log$/.test(n) || /_wood$/.test(n) || /_stem$/.test(n) || /_hyphae$/.test(n);
+    }
+
+    // Existing saplings/trunks (plus recently planted positions passed by the
+    // bot) are blockers so new saplings get enough room for separate canopies.
+    var blockers = [];
+    if (minSpacing > 0) {
+      try {
+        var sapPts = bot.findBlocks({
+          matching: isSaplingBlock, maxDistance: maxDistance + 6, count: 800
+        });
+        for (var sp = 0; sp < sapPts.length; sp++) {
+          blockers.push({
+            x: Math.floor(sapPts[sp].x),
+            y: Math.floor(sapPts[sp].y),
+            z: Math.floor(sapPts[sp].z)
+          });
+        }
+      } catch (e1) {}
+      try {
+        var logPts = bot.findBlocks({
+          matching: isLogBlock, maxDistance: maxDistance + 6, count: 1200
+        });
+        for (var lp = 0; lp < logPts.length; lp++) {
+          blockers.push({
+            x: Math.floor(logPts[lp].x),
+            y: Math.floor(logPts[lp].y),
+            z: Math.floor(logPts[lp].z)
+          });
+        }
+      } catch (e2) {}
+      for (var ex = 0; ex < excluded.length; ex++) {
+        var item = excluded[ex];
+        if (item && item.length >= 3) {
+          blockers.push({
+            x: Math.floor(Number(item[0])),
+            y: Math.floor(Number(item[1])),
+            z: Math.floor(Number(item[2]))
+          });
+        }
+      }
+    }
+
+    // Scan surface columns outward from the bot rather than findBlocks(..., 600)
+    // so subsurface dirt near spawn cannot crowd out valid outer spots.
     var bp = bot.entity.position;
+    var bx = Math.floor(bp.x), by = Math.floor(bp.y), bz = Math.floor(bp.z);
+    var rMax = Math.floor(maxDistance);
+    var rMax2 = maxDistance * maxDistance;
+    var minSpawn2 = minSpawnDist * minSpawnDist;
+    var minSpacing2 = minSpacing * minSpacing;
+    var cols = [];
+    for (var dx = -rMax; dx <= rMax; dx++) {
+      for (var dz = -rMax; dz <= rMax; dz++) {
+        var dist2 = dx * dx + dz * dz;
+        if (dist2 > rMax2) continue;
+        // Use 2-block stride outside 28 blocks to stay fast across large radii.
+        if (dist2 > 28 * 28 && ((dx & 1) !== 0 || (dz & 1) !== 0)) continue;
+        var cx = bx + dx, cz = bz + dz;
+        if (hasSpawn && minSpawnDist > 0) {
+          var sdx = (cx + 0.5) - spawnX;
+          var sdz = (cz + 0.5) - spawnZ;
+          if (sdx * sdx + sdz * sdz < minSpawn2) continue;
+        }
+        cols.push([dist2, cx, cz]);
+      }
+    }
+    cols.sort(function (a, b) { return a[0] - b[0]; });
+
+    var maxY = (bot.game && bot.game.height ? bot.game.height : 320) - 7;
+    var topScanY = Math.min(maxY, by + 16);
+    var botScanY = Math.max(-60, by - 16);
     var dirs = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
     var spots = [];
-    for (var i = 0; i < found.length && spots.length < count; i++) {
-      var p = found[i];
-      var x = Math.floor(p.x), y = Math.floor(p.y), z = Math.floor(p.z);
-      var ground = bot.blockAt(new Vec3(x, y, z));
-      if (!ground || !groundNames[String(ground.name)]) continue;
+    for (var i = 0; i < cols.length && spots.length < count; i++) {
+      var x = cols[i][1], z = cols[i][2];
+      // Find the top exposed solid block in this column near bot elevation.
+      var y = null;
+      var ground = null;
+      for (var yy = topScanY; yy >= botScanY; yy--) {
+        var blkAt = bot.blockAt(new Vec3(x, yy, z));
+        if (!blkAt) continue;
+        if (airLike(blkAt)) continue;
+        if (groundNames[String(blkAt.name)]) {
+          y = yy;
+          ground = blkAt;
+        }
+        break;
+      }
+      if (y === null || !ground) continue;
+      if (minSpacing > 0) {
+        var targetY = y + 1;
+        var spacedOk = true;
+        for (var bi = 0; bi < blockers.length; bi++) {
+          var bl = blockers[bi];
+          if (Math.abs(bl.y - targetY) > 12) continue;
+          var bdx = x - bl.x, bdz = z - bl.z;
+          if (bdx * bdx + bdz * bdz < minSpacing2) { spacedOk = false; break; }
+        }
+        if (!spacedOk) continue;
+        for (var si = 0; si < spots.length; si++) {
+          var prior = spots[si];
+          if (Math.abs(prior.y - y) > 12) continue;
+          var pdx = x - prior.x, pdz = z - prior.z;
+          if (pdx * pdx + pdz * pdz < minSpacing2) { spacedOk = false; break; }
+        }
+        if (!spacedOk) continue;
+      }
       var okAir = true;
       for (var h = 1; h <= 5; h++) {
         if (!airLike(bot.blockAt(new Vec3(x, y + h, z)))) { okAir = false; break; }
@@ -320,20 +532,20 @@ FIND_PLANT_SPOTS_JS = globalThis.eval("""(function (bot, Vec3, maxDistance, coun
       var bestStand = null;
       var bestD2 = 1e9;
       for (var di = 0; di < dirs.length; di++) {
-        var dx = dirs[di][0], dz = dirs[di][1];
-        var sx = x + dx, sz = z + dz;
-        var sy = null;
+        var dx2 = dirs[di][0], dz2 = dirs[di][1];
+        var sx2 = x + dx2, sz2 = z + dz2;
+        var sy2 = null;
         for (var cy = y - 1; cy <= y + 1; cy++) {
-          var sb = bot.blockAt(new Vec3(sx, cy, sz));
+          var sb = bot.blockAt(new Vec3(sx2, cy, sz2));
           if (!solidGround(sb)) continue;
-          if (!airLike(bot.blockAt(new Vec3(sx, cy + 1, sz)))) continue;
-          if (!airLike(bot.blockAt(new Vec3(sx, cy + 2, sz)))) continue;
-          sy = cy + 1;
+          if (!airLike(bot.blockAt(new Vec3(sx2, cy + 1, sz2)))) continue;
+          if (!airLike(bot.blockAt(new Vec3(sx2, cy + 2, sz2)))) continue;
+          sy2 = cy + 1;
           break;
         }
-        if (sy === null) continue;
-        var d2 = Math.pow(sx + 0.5 - bp.x, 2) + Math.pow(sz + 0.5 - bp.z, 2);
-        if (d2 < bestD2) { bestD2 = d2; bestStand = [sx, sy, sz]; }
+        if (sy2 === null) continue;
+        var d2 = Math.pow(sx2 + 0.5 - bp.x, 2) + Math.pow(sz2 + 0.5 - bp.z, 2);
+        if (d2 < bestD2) { bestD2 = d2; bestStand = [sx2, sy2, sz2]; }
       }
       if (!bestStand) continue;
       spots.push({ x: x, y: y, z: z, ground: String(ground.name), stand: bestStand });
@@ -865,6 +1077,8 @@ class BotContext:
         self.after_return_hide = False
         self.last_messagestr = ''
         self.last_game_info = ''
+        self.recent_jibberish = []
+        self.planted_saplings = []       # (x, y, z, planted_at) recent placements
         self.tree_count = 0
         self.logs_chopped = 0
         self.saplings_planted = 0
@@ -957,6 +1171,74 @@ def bot_chat(ctx, text):
             ctx.logger.log(f'[chat] -> {chunk}')
         except Exception as exc:
             ctx.logger.log(f'[chat] FAILED to send {chunk!r}: {js_error_message(exc)}')
+
+
+def bot_chat_names(ctx):
+    names = []
+
+    def add(value):
+        if not value:
+            return
+        name = str(value).strip()
+        if name and all(name.lower() != existing.lower() for existing in names):
+            names.append(name)
+
+    try:
+        add(getattr(ctx.bot, 'username', ''))
+    except Exception:
+        pass
+    if USERNAME:
+        add(USERNAME)
+        if '@' in USERNAME:
+            add(USERNAME.split('@', 1)[0])
+    for alias in BOT_CHAT_ALIASES:
+        add(alias)
+    return names
+
+
+def message_addresses_bot(message, names):
+    low = str(message or '').lower()
+    if not low:
+        return False
+    for name in names:
+        token = str(name or '').lower()
+        if not token:
+            continue
+        pattern = r'(?<![a-z0-9_])' + re.escape(token) + r'(?![a-z0-9_])'
+        if re.search(pattern, low):
+            return True
+    return False
+
+
+def pick_jibberish(ctx):
+    recent = getattr(ctx, 'recent_jibberish', [])
+    recent_set = set(recent[-4:])
+    pool = [reply for reply in JIBBERISH_REPLIES if reply not in recent_set]
+    if not pool:
+        pool = list(JIBBERISH_REPLIES)
+    reply = random.choice(pool)
+    recent.append(reply)
+    ctx.recent_jibberish = recent[-4:]
+    return reply
+
+
+def maybe_respond_to_chat(ctx, username, message, whisper=False):
+    sender = str(username or '').strip()
+    text = str(message or '').strip()
+    if not text:
+        return False
+    names = bot_chat_names(ctx)
+    if sender and any(sender.lower() == name.lower() for name in names):
+        return False
+    if not whisper and not message_addresses_bot(text, names):
+        return False
+    reply = pick_jibberish(ctx)
+    ctx.logger.log(
+        f'[chat] addressed by {sender or "?"}{" (whisper)" if whisper else ""}: '
+        f'{text[:160]!r} -> jibberish reply {reply!r}'
+    )
+    bot_chat(ctx, reply)
+    return True
 
 
 def setup_pathfinder(ctx):
@@ -1204,7 +1486,7 @@ def navigate_to(
             d = dist2d(pos[0], pos[2], gx, gz)
         else:
             d = dist3d(pos, (gx, gy, gz))
-        if d <= goal_range + 0.9:
+        if d <= goal_range + min(0.9, goal_range * 0.45):
             reached = True
             break
         if last_check_pos is None or dist3d(pos, last_check_pos) > 0.6:
@@ -1214,7 +1496,7 @@ def navigate_to(
             close_opened_doors(ctx, force=False)
         status = ctx.path_status
         status_age = time.time() - ctx.path_status_time
-        if status in ('noPath', 'timeout') and status_age > 1.0:
+        if status in ('noPath', 'timeout') and status_age > 0.6:
             # Wooden doors are opened by pathfinder itself (canOpenDoors +
             # useOne) and patched as passable in movement planning. If it
             # still cannot find a path, retrying a lone door is pointless.
@@ -1925,17 +2207,14 @@ def inventory_diff(before, after):
     return diff
 
 
-def collect_drops(ctx, center=None, radius=DROP_COLLECT_RADIUS):
-    """Pick up nearby dropped item entities (wood blocks, saplings, leaves drops).
-    Returns an interruption reason string or None.
-    """
+def _filter_drop_candidates(ctx, center, radius, log_water=False):
     bot = ctx.bot
     pos = bot_pos(bot)
     if pos is None:
-        return 'disconnect'
+        return []
     raw = json_call(ITEM_DROPS_JS, bot)
     if not isinstance(raw, list) or not raw:
-        return None
+        return []
     center_pos = center if center is not None else pos
     now = time.time()
     candidates = []
@@ -1954,13 +2233,47 @@ def collect_drops(ctx, center=None, radius=DROP_COLLECT_RADIUS):
             continue
         surface_block = block_at_pos(ctx, ep[0], ep[1], ep[2])
         if is_water_name(block_name(surface_block)):
-            ctx.logger.log(f'[pickup] skipping drop in water at {fmt_pos(ep)}')
+            if log_water:
+                ctx.logger.log(f'[pickup] skipping drop in water at {fmt_pos(ep)}')
             continue
+        if ep[1] > pos[1] + 2.5:
+            surf = surface_at(ctx, ep[0], ep[2])
+            if surf.get('ok') and ep[1] > int(surf['y']) + 3.0:
+                continue
         d = dist3d(ep, pos)
         candidates.append((d, ep, eid, fkey))
+    candidates.sort(key=lambda item: item[0])
+    return candidates
+
+
+def _drop_still_present(ctx, eid, ep):
+    raw = json_call(ITEM_DROPS_JS, ctx.bot)
+    if not isinstance(raw, list) or not raw:
+        return False
+    for e in raw:
+        if eid is not None and e.get('id') == eid:
+            return True
+        try:
+            p2 = (float(e['x']), float(e['y']), float(e['z']))
+            if dist3d(p2, ep) <= 0.8:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def collect_drops(ctx, center=None, radius=DROP_COLLECT_RADIUS):
+    """Pick up nearby dropped item entities (wood blocks, saplings, leaves drops).
+    Returns an interruption reason string or None.
+    """
+    bot = ctx.bot
+    pos = bot_pos(bot)
+    if pos is None:
+        return 'disconnect'
+    center_pos = center if center is not None else pos
+    candidates = _filter_drop_candidates(ctx, center_pos, radius, log_water=True)
     if not candidates:
         return None
-    candidates.sort(key=lambda item: item[0])
     before = inventory_counts(bot)
     ctx.logger.log(
         f'[pickup] {len(candidates)} drop(s) within {radius:.0f} of '
@@ -1975,7 +2288,7 @@ def collect_drops(ctx, center=None, radius=DROP_COLLECT_RADIUS):
         attempted += 1
         ctx.logger.log(f'[pickup] moving to drop id={eid} at {fmt_pos(ep)} d={d:.1f}')
         res = navigate_to(
-            ctx, ep[0], math.floor(ep[1]), ep[2], goal_range=1.4, timeout=10.0,
+            ctx, ep[0], math.floor(ep[1]), ep[2], goal_range=0.6, timeout=10.0,
             allow_doors=True, abort_check=make_abort_check(ctx, True),
             label='pickup'
         )
@@ -1992,7 +2305,7 @@ def collect_drops(ctx, center=None, radius=DROP_COLLECT_RADIUS):
                 p = bot_pos(bot)
                 if p is None:
                     break
-                if dist2d(p[0], p[2], ep[0], ep[2]) < 1.2:
+                if dist2d(p[0], p[2], ep[0], ep[2]) < 0.9:
                     break
                 dx, dz = ep[0] - p[0], ep[2] - p[2]
                 yaw = math.atan2(-dx, dz)
@@ -2005,20 +2318,21 @@ def collect_drops(ctx, center=None, radius=DROP_COLLECT_RADIUS):
                 time.sleep(0.15)
             stop_movement(bot)
         time.sleep(0.35)
-        p_after = bot_pos(bot)
-        if p_after is not None and dist3d(p_after, ep) > 2.6:
-            # Remember unreachable drops briefly so the bot does not loop on them.
-            ctx.failed_drops[fkey] = time.time() + 30.0
-            if res[0] == 'ok':
-                ctx.logger.log(
-                    f'[pickup] drop id={eid} still {dist3d(p_after, ep):.1f} blocks away; '
-                    'cooling down 30s'
-                )
+        if _drop_still_present(ctx, eid, ep):
+            # Cooldown any drop that was not collected after attempting it so
+            # drops behind walls/doors or on ledges never cause tight loops.
+            p_after = bot_pos(bot)
+            d_after = dist3d(p_after, ep) if p_after is not None else -1.0
+            ctx.failed_drops[fkey] = time.time() + FAILED_DROP_COOLDOWN
+            ctx.logger.log(
+                f'[pickup] drop id={eid} still present ({d_after:.1f} blocks away); '
+                f'cooling down {FAILED_DROP_COOLDOWN:.0f}s'
+            )
         else:
             ctx.failed_drops.pop(fkey, None)
     after = inventory_counts(bot)
     diff = inventory_diff(before, after)
-    gained = {k[1:]: v for k, v in diff.items() if k.startswith('-')}
+    gained = {k: v for k, v in diff.items() if not k.startswith('-')}
     if gained:
         ctx.logger.log(f'[pickup] collected: {gained}')
     else:
@@ -2045,9 +2359,39 @@ def replant_saplings(ctx):
         item_name = sorted(saplings.keys())[0]
         if planted_this_call == 0:
             ctx.logger.log(f'[replant] saplings in inventory: {saplings}')
+
+        # Keep track of just-planted saplings until the world update arrives,
+        # and forget old entries that are no longer saplings.
+        now = time.time()
+        recent_planted = []
+        for entry in ctx.planted_saplings:
+            if len(entry) != 4:
+                continue
+            px, py, pz, pt = entry
+            if now - pt < 15.0:
+                recent_planted.append(entry)
+            else:
+                placed_name = block_name(safe_block_at(bot, px, py, pz))
+                if is_sapling_name(placed_name):
+                    recent_planted.append(entry)
+        ctx.planted_saplings = recent_planted[-120:]
+
+        anchor = ctx.spawn_point if ctx.spawn_point is not None else ctx.bed_pos
+        opts = {
+            'minSpacing': SAPLING_MIN_SPACING,
+            'minSpawnDist': SAPLING_MIN_SPAWN_DISTANCE if anchor is not None else 0.0,
+            'excluded': [[e[0], e[1], e[2]] for e in ctx.planted_saplings],
+        }
+        if anchor is not None:
+            opts['spawnX'] = float(anchor[0])
+            opts['spawnZ'] = float(anchor[2])
+        opts_json = json.dumps(opts)
+
         spots = None
-        for radius in (26.0, 42.0):
-            raw = json_call(FIND_PLANT_SPOTS_JS, bot, Vec3, radius, 80, timeout=15)
+        for radius in SAPLING_SEARCH_RADII:
+            raw = json_call(
+                FIND_PLANT_SPOTS_JS, bot, Vec3, radius, 80, opts_json, timeout=15
+            )
             if isinstance(raw, dict):
                 ctx.logger.log(f'[replant] find spots error: {raw.get("error")}')
                 break
@@ -2057,11 +2401,15 @@ def replant_saplings(ctx):
         if not spots:
             ctx.logger.log(
                 f'[replant] no valid grow spot found near {fmt_pos(bot_pos(bot))} '
-                f'for {item_name}; leaving saplings in inventory'
+                f'for {item_name} '
+                f'(min_spawn_dist={SAPLING_MIN_SPAWN_DISTANCE}, '
+                f'min_spacing={SAPLING_MIN_SPACING}); leaving saplings in inventory'
             )
             return None
         ctx.logger.log(
-            f'[replant] found {len(spots)} grow spot(s) within range; trying {item_name} x{saplings[item_name]}'
+            f'[replant] found {len(spots)} grow spot(s) within range '
+            f'(min_spawn_dist={SAPLING_MIN_SPAWN_DISTANCE}, '
+            f'min_spacing={SAPLING_MIN_SPACING}); trying {item_name} x{saplings[item_name]}'
         )
         placed = False
         for spot in spots[:10]:
@@ -2105,9 +2453,12 @@ def replant_saplings(ctx):
                     continue
                 ctx.saplings_planted += 1
                 planted_this_call += 1
+                ctx.planted_saplings.append((gx, gy + 1, gz, time.time()))
+                ctx.planted_saplings = ctx.planted_saplings[-120:]
                 ctx.logger.log(
                     f'[replant] planted {item_name} at ({gx},{gy+1},{gz}) on {ground_name} '
                     f'stand=({sx},{sy},{sz}); placed_block={placed_block} '
+                    f'spawn_dist={home_dist(ctx, gx + 0.5, gz + 0.5):.1f} '
                     f'inventory {before_cnt}->{after_cnt} total_planted={ctx.saplings_planted}'
                 )
                 placed = True
@@ -2154,17 +2505,26 @@ def find_nearest_tree(ctx):
         d = dist3d((c[0] + 0.5, c[1] + 0.5, c[2] + 0.5), pos)
         candidates.append((d, c))
     candidates.sort(key=lambda item: item[0])
-    checked_surface = 0
+    surf_cache = {}
     for d, c in candidates:
         block = safe_block_at(bot, *c)
         if block_name(block) in (None, 'air', 'cave_air', 'void_air'):
             continue
-        # Only surface trees: reject logs well below the column surface.
-        if checked_surface < 8:
-            checked_surface += 1
-            surf = surface_at(ctx, c[0], c[2])
-            if surf.get('ok') and c[1] < int(surf['y']) - 1:
+        col = (c[0], c[2])
+        if col not in surf_cache:
+            if len(surf_cache) >= 60:
                 continue
+            surf_cache[col] = surface_at(ctx, c[0], c[2])
+        surf = surf_cache[col]
+        if surf.get('water'):
+            continue
+        if surf.get('ok'):
+            sy = int(surf['y'])
+            # Reject underground logs and floating high-canopy logs out of reach.
+            if c[1] < sy - 1 or c[1] > sy + MAX_LOG_ABOVE_SURFACE:
+                continue
+        elif c[1] > pos[1] + MAX_LOG_ABOVE_SURFACE:
+            continue
         return c
     return None
 
@@ -2187,8 +2547,9 @@ def dig_tree_part(ctx, coord, expect_log, max_ms):
     if not ok_name:
         return 'gone'
     if not within_reach(ctx, x, y, z):
-        # First let the pathfinder try to find elevated terrain/leaves near the
-        # block's height, then fall back to standing directly below it.
+        # First let the pathfinder try to find elevated terrain near the
+        # block's height, then fall back to standing directly below it only
+        # when not already underneath it and vertically within plausible reach.
         res = navigate_to(
             ctx, x, y, z, goal_range=2.4, timeout=7.0, allow_doors=True,
             xz_only=False, abort_check=make_abort_check(ctx, True),
@@ -2197,13 +2558,20 @@ def dig_tree_part(ctx, coord, expect_log, max_ms):
         if res[0] == 'interrupted':
             return res[1]
         if not within_reach(ctx, x, y, z):
-            res = navigate_to(
-                ctx, x, y, z, goal_range=2.0, timeout=8.0, allow_doors=True,
-                xz_only=True, abort_check=make_abort_check(ctx, True),
-                label='tree_part_xz'
+            cur_pos = bot_pos(bot)
+            already_under = (
+                cur_pos is not None
+                and dist2d(cur_pos[0], cur_pos[2], x + 0.5, z + 0.5) <= 2.2
             )
-            if res[0] == 'interrupted':
-                return res[1]
+            too_high = cur_pos is not None and (y + 0.5) - (cur_pos[1] + 1.62) > 4.6
+            if not already_under and not too_high:
+                res = navigate_to(
+                    ctx, x, y, z, goal_range=2.0, timeout=8.0, allow_doors=True,
+                    xz_only=True, abort_check=make_abort_check(ctx, True),
+                    label='tree_part_xz'
+                )
+                if res[0] == 'interrupted':
+                    return res[1]
         if not within_reach(ctx, x, y, z):
             return 'unreachable'
     r = interrupt_reason(ctx, check_time=True)
@@ -2239,8 +2607,27 @@ def harvest_tree(ctx, tree_coord):
         ctx.failed_trees[tree_coord] = time.time() + FAILED_TREE_COOLDOWN
         return None
     logs = [tuple(p) for p in (parts.get('logs') or [])]
+    all_logs = [tuple(p) for p in (parts.get('allLogs') or logs)]
     leaves = [tuple(p) for p in (parts.get('leaves') or [])]
-    ctx.logger.log(f'[tree] parts: logs={len(logs)} leaves_in_scan={len(leaves)}')
+    ctx.logger.log(
+        f'[tree] parts: reachable_logs={len(logs)}/{len(all_logs)} '
+        f'reachable_leaves={len(leaves)}'
+    )
+
+    def mark_tree_cooldown(seconds):
+        until = time.time() + seconds
+        for lc in all_logs:
+            ctx.failed_trees[lc] = until
+        ctx.failed_trees[tree_coord] = until
+
+    if not logs:
+        ctx.logger.log(
+            f'[tree] #{ctx.tree_count} has no ground-reachable logs; '
+            f'cooling down {len(all_logs)} log(s) for {FAILED_TREE_COOLDOWN:.0f}s'
+        )
+        mark_tree_cooldown(FAILED_TREE_COOLDOWN)
+        return None
+
     equip = json_call(EQUIP_JS, bot, '*_axe', timeout=6)
     if equip.get('ok'):
         ctx.logger.log(f'[tree] equipped axe: {equip.get("name")}')
@@ -2250,18 +2637,13 @@ def harvest_tree(ctx, tree_coord):
     if start_pos is None:
         start_pos = (tx + 0.5, ty + 0.5, tz + 0.5)
     logs.sort(key=lambda c: (
-        dist3d((c[0] + 0.5, c[1] + 0.5, c[2] + 0.5), start_pos), c[1]
+        c[1], dist3d((c[0] + 0.5, c[1] + 0.5, c[2] + 0.5), start_pos)
     ))
-
-    def mark_tree_cooldown(seconds):
-        until = time.time() + seconds
-        for lc in logs:
-            ctx.failed_trees[lc] = until
-        ctx.failed_trees[tree_coord] = until
 
     chopped = 0
     failed = 0
     unreachable = 0
+    consec_unreachable = 0
     for idx, c in enumerate(logs[:MAX_LOGS_PER_TREE]):
         if idx > 0 and idx % 3 == 0:
             r = interrupt_reason(ctx, check_time=True)
@@ -2274,11 +2656,19 @@ def harvest_tree(ctx, tree_coord):
         outcome = dig_tree_part(ctx, c, True, 12000)
         if outcome == 'dug':
             chopped += 1
+            consec_unreachable = 0
             ctx.logs_chopped += 1
             ctx.logger.log(f'[chop] log {chopped}/{len(logs)} dug at {c}')
         elif outcome == 'unreachable':
             unreachable += 1
+            consec_unreachable += 1
             ctx.logger.log(f'[chop] log unreachable at {c} from {fmt_pos(bot_pos(bot))}')
+            if consec_unreachable >= MAX_UNREACHABLE_LOGS:
+                ctx.logger.log(
+                    f'[chop] {consec_unreachable} consecutive unreachable logs; '
+                    'stopping log loop early'
+                )
+                break
         elif outcome == 'failed':
             failed += 1
         elif outcome in ('creeper', 'night', 'storm', 'dark', 'disconnect'):
@@ -2287,16 +2677,22 @@ def harvest_tree(ctx, tree_coord):
             return outcome
     ctx.logger.log(
         f'[chop] logs summary: chopped={chopped} failed={failed} unreachable={unreachable} '
-        f'of {len(logs)}'
+        f'of {len(logs)} reachable ({len(all_logs)} total)'
     )
-    if chopped < len(logs):
-        # Cooldown every log still in this tree so it is not re-selected
-        # repeatedly as a fresh tree via its neighboring log blocks.
+    if chopped < len(all_logs):
+        # Cooldown every log still in this tree (including unreachable high
+        # canopy logs) so it is not re-selected repeatedly.
         mark_tree_cooldown(FAILED_TREE_COOLDOWN)
-    elif logs:
-        for lc in logs:
+    elif all_logs:
+        for lc in all_logs:
             ctx.failed_trees.pop(lc, None)
         ctx.failed_trees.pop(tree_coord, None)
+
+    if chopped == 0:
+        ctx.logger.log(
+            f'[tree] #{ctx.tree_count} skipped drops/leaves after chopping 0 logs'
+        )
+        return None
 
     # Collect wood drops promptly before leaves so they do not despawn.
     time.sleep(0.25)
@@ -2304,13 +2700,21 @@ def harvest_tree(ctx, tree_coord):
     if r:
         return r
 
-    # Break some leaves to obtain saplings (and clean canopy).
-    leaves.sort(key=lambda c: (dist3d((c[0] + 0.5, c[1] + 0.5, c[2] + 0.5),
-                                       (tx + 0.5, ty + 0.5, tz + 0.5)), c[1]))
+    # Break some ground-reachable leaves to obtain saplings (and clean canopy).
+    leaves.sort(key=lambda c: (
+        c[1], dist3d((c[0] + 0.5, c[1] + 0.5, c[2] + 0.5), (tx + 0.5, ty + 0.5, tz + 0.5))
+    ))
     leaves_dug = 0
     leaves_skipped = 0
+    consec_leaf_fail = 0
     for idx, c in enumerate(leaves):
         if leaves_dug >= MAX_LEAVES_PER_TREE:
+            break
+        if consec_leaf_fail >= MAX_UNREACHABLE_LEAVES or leaves_skipped >= MAX_UNREACHABLE_LEAVES * 2:
+            ctx.logger.log(
+                f'[leaves] stopping early after {leaves_skipped} unreachable/failed leaves '
+                f'({leaves_dug} dug)'
+            )
             break
         if idx > 0 and idx % 2 == 0:
             r = interrupt_reason(ctx, check_time=True)
@@ -2327,10 +2731,13 @@ def harvest_tree(ctx, tree_coord):
         outcome = dig_tree_part(ctx, c, False, 6000)
         if outcome == 'dug':
             leaves_dug += 1
+            consec_leaf_fail = 0
         elif outcome == 'unreachable':
             leaves_skipped += 1
+            consec_leaf_fail += 1
         elif outcome == 'failed':
             leaves_skipped += 1
+            consec_leaf_fail += 1
         elif outcome in ('creeper', 'night', 'storm', 'dark', 'disconnect'):
             ctx.logger.log(f'[tree] interrupted ({outcome}) during leaves ({leaves_dug} dug)')
             ctx.failed_trees[tree_coord] = time.time() + 20.0
@@ -2345,9 +2752,9 @@ def harvest_tree(ctx, tree_coord):
         return r
     inv_after = inventory_counts(bot)
     diff = inventory_diff(inv_before, inv_after)
-    gained = {k[1:]: v for k, v in diff.items() if k.startswith('-')}
+    gained = {k: v for k, v in diff.items() if not k.startswith('-')}
     ctx.logger.log(
-        f'[tree] #{ctx.tree_count} done at ({tx},{ty},{tz}): logs={chopped}/{len(logs)} '
+        f'[tree] #{ctx.tree_count} done at ({tx},{ty},{tz}): logs={chopped}/{len(all_logs)} '
         f'leaves={leaves_dug} gained={gained} inventory_saplings={sapling_items(bot)}'
     )
     return None
@@ -2407,23 +2814,7 @@ def choose_wander_target(ctx):
 
 
 def _nearby_drops(ctx, center, radius):
-    raw = json_call(ITEM_DROPS_JS, ctx.bot)
-    if not isinstance(raw, list) or not raw:
-        return []
-    now = time.time()
-    out = []
-    for e in raw:
-        try:
-            ep = (float(e['x']), float(e['y']), float(e['z']))
-        except Exception:
-            continue
-        eid = e.get('id')
-        fkey = ('id', eid) if eid is not None else ('pos', round(ep[0], 1), round(ep[1], 1), round(ep[2], 1))
-        if now < ctx.failed_drops.get(fkey, 0.0):
-            continue
-        if dist3d(ep, center) <= radius:
-            out.append(e)
-    return out
+    return _filter_drop_candidates(ctx, center, radius, log_water=False)
 
 
 def has_daytime_work(ctx):
@@ -2845,6 +3236,24 @@ def run_bot(logger, session_number, shared):
         # Log chat/game messages (trim very long ones).
         logger.log(f'[chat] <= {msg[:300]}')
 
+    @On(bot, 'chat')
+    def on_chat(*args):
+        try:
+            username = args[0] if len(args) > 0 else ''
+            message = args[1] if len(args) > 1 else ''
+            maybe_respond_to_chat(ctx, username, message, whisper=False)
+        except Exception as exc:
+            logger.log(f'[chat] handler error: {exc}')
+
+    @On(bot, 'whisper')
+    def on_whisper(*args):
+        try:
+            username = args[0] if len(args) > 0 else ''
+            message = args[1] if len(args) > 1 else ''
+            maybe_respond_to_chat(ctx, username, message, whisper=True)
+        except Exception as exc:
+            logger.log(f'[chat] whisper handler error: {exc}')
+
     @On(bot, 'path_update')
     def on_path_update(*args):
         try:
@@ -2853,12 +3262,19 @@ def run_bot(logger, session_number, shared):
             if status is None:
                 return
             status_str = str(status)
+            prev_status = ctx.path_status
+            now = time.time()
             ctx.path_status = status_str
-            ctx.path_status_time = time.time()
+            ctx.path_status_time = now
             if status_str == 'goal_reached':
-                ctx.goal_reached_time = time.time()
-            if status_str in ('noPath', 'timeout', 'goal_reached', 'partial'):
+                ctx.goal_reached_time = now
+            if status_str in ('noPath', 'timeout', 'goal_reached'):
                 logger.log(f'[pathfinder] status={status_str} pos={fmt_pos(bot_pos(bot))}')
+            elif status_str == 'partial':
+                last_partial_log = getattr(ctx, 'last_partial_log', 0.0)
+                if prev_status != 'partial' or (now - last_partial_log) >= 3.0:
+                    ctx.last_partial_log = now
+                    logger.log(f'[pathfinder] status=partial pos={fmt_pos(bot_pos(bot))}')
         except Exception as exc:
             logger.log(f'[pathfinder] path_update handler error: {exc}')
 
