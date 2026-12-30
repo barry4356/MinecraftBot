@@ -15,9 +15,14 @@ stores its haul in the nearest chest, and sleeps through the night.
     letting the pathfinder handle wooden doors directly (`canOpenDoors` plus wooden door
     IDs in its `openable` set, so it opens them through its own `useOne` interactions).
     Movement planning is patched so open doors are treated as passable and closed doors
-    expose a usable doorway instead of being permanently solid. The bot closes wooden
-    doors behind itself once it has walked clear of them. Fence gates are removed from the
-    openable set, added to the avoid list, and never opened or walked through.
+    expose a usable doorway instead of being permanently solid. If the bot ever stalls
+    next to or inside a wooden doorway (for example, clipping the swung-open door leaf
+    when approaching off-center), navigation reads the door's `facing`/`hinge`, opens it
+    if closed, aligns to the clear side of the doorway, steps through cleanly, closes it
+    behind itself, and resumes pathfinding. Auto-closing doors only closes doors behind
+    the bot relative to its navigation target so it does not shut doors in front of
+    itself. Fence gates are removed from the openable set, added to the avoid list, and
+    never opened or walked through.
   - Runs away from creepers (sprinting/jumping, staying out of water and away from gates)
     until no creeper is within 18 blocks for a few seconds, then resumes wandering.
   - Escapes back toward daylight/land if it ends up underground or in water.
@@ -45,18 +50,32 @@ stores its haul in the nearest chest, and sleeps through the night.
 - **Return & sleep**
   - Starts returning 600 ticks (30 seconds) before sunset (`timeOfDay >= 11400`) or during
     a thunderstorm (`isRaining && thunderState > 0`).
-  - Chats that it is done working, walks to spawn, then uses the nearest chest to spawn:
-    deposits everything, logs the deposit, and chats the chest's aggregated item counts.
-  - Walks to the nearest bed to spawn, waits until the game allows sleep if needed, sleeps,
-    and on waking in the morning chats that it is heading back out.
+  - Chats that it is done working, walks to the spawn/home area, then uses the nearest
+    chest to spawn: deposits everything (retrying navigation if needed), logs the deposit,
+    and chats the chest's aggregated item counts.
+  - Walks inside to the nearest bed to spawn (retrying while waiting for the sleep window
+    if not yet inside next to the bed, so it does not stand outside the door after
+    sunset). As the last step right before sleeping (including on hide-mode sleep
+    retries), deposits any remaining held items in the chest.
+  - Sleeps through the night; first thing on waking in the morning (and on daytime
+    startup if holding leftover non-sapling items), deposits any held items in the
+    nearest chest before chatting that it is heading back out.
 - **Hide**
   - When ambient light is too low for zombies but sleeping is not permitted (e.g. rainy
-    daytime), walks to spawn and waits there until the weather clears or sleep/return is
-    possible.
+    daytime or after a failed sleep attempt), walks to the indoor home anchor (nearest
+    bed/chest to spawn, falling back to spawn) and waits there until the weather clears
+    or sleep/return is possible.
 - **Resilience**
-  - Reconnects after disconnect; remembers the first spawn point, chosen bed, and chest
-    across reconnects. Handles death/respawn, interrupted navigation, unreachable targets,
-    and failed sleep attempts with cooldowns/fallbacks instead of tight loops.
+  - Reconnects after disconnect and persists its confirmed respawn point, bed, and home
+    chest across restarts in `AI/BradLumberjackV1_state.json` (keyed by server/account).
+    "Spawn" tracks the bot's actual **respawn** point (updated whenever the bot respawns
+    after death or sleeps/wakes at its bed, rather than latching onto wherever it last
+    logged out). Bed/chest discovery anchors the chest to the bed, penalizes different
+    elevations so underground beds/chests are not picked over same-floor home blocks,
+    preserves saved coordinates while home chunks are unloaded, and cools down occupied
+    or unreachable unconfirmed beds/chests. Handles death/respawn, `spawnReset`,
+    interrupted navigation, unreachable targets, and failed sleep attempts with
+    cooldowns/fallbacks instead of tight loops.
 
 ## Design
 
@@ -67,9 +86,14 @@ stores its haul in the nearest chest, and sleeps through the night.
   promises) on the Node side.
 - Pathfinder door setup patches `Movements.getBlock` for door orientation/open state,
   wraps `bot.activateBlock` to wait for the door's state change before re-planning, and
-  presents open doors as shape-less to path waypoint processing. Navigation no longer
-  runs a manual open/close door fallback loop, which previously caused the bot to toggle
-  a door forever when pathfinder could not path through it.
+  presents open doors as shape-less to path waypoint processing. When navigation stalls
+  at a wooden doorway (clipping an open leaf or stuck inside a closed door block), a
+  targeted doorway-passthrough helper aligns to the clear side computed from the door's
+  `facing`/`hinge` properties, steps through, closes the door behind the bot, and
+  resumes pathfinding. `close_opened_doors` checks the navigation target direction so it
+  only closes doors behind the bot.
+- Chest deposits read live player slots from the open container (`container.items()`)
+  instead of stale `bot.inventory.items()`, avoiding duplicate-pass slot errors.
 - Chat responses use Mineflayer `chat`/`whisper` events, matching the bot's username
   and a small alias list as whole words, ignoring its own messages, and choosing a
   jibberish reply that has not been used in the last few responses.

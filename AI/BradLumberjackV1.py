@@ -34,6 +34,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROFILES_FOLDER = os.path.join(BASE_DIR, 'auth-cache')
 LOG_DIR = os.path.join(BASE_DIR, 'Logs')
 LOG_PATH = os.path.join(LOG_DIR, 'BradLumberjackV1.txt')
+STATE_PATH = os.path.join(BASE_DIR, 'BradLumberjackV1_state.json')
 
 # ---------------------------------------------------------------------------
 # Tunables
@@ -824,8 +825,14 @@ CHEST_DEPOSIT_JS = globalThis.eval("""(async function (bot, Vec3, x, y, z) {
     container = await bot.openContainer(block);
     var deposited = [];
     var errors = [];
+    function playerItems() {
+      try {
+        if (container && typeof container.items === 'function') return container.items() || [];
+      } catch (e0) {}
+      return bot.inventory.items() || [];
+    }
     for (var pass = 0; pass < 4; pass++) {
-      var items = bot.inventory.items();
+      var items = playerItems();
       if (!items.length) break;
       var moved = false;
       for (var i = 0; i < items.length; i++) {
@@ -840,12 +847,13 @@ CHEST_DEPOSIT_JS = globalThis.eval("""(async function (bot, Vec3, x, y, z) {
         }
       }
       if (!moved) break;
+      await new Promise(function (resolve) { setTimeout(resolve, 120); });
     }
     await new Promise(function (resolve) { setTimeout(resolve, 180); });
     var chestItems = container.containerItems().map(function (it) {
       return { name: String(it.name), count: it.count };
     });
-    var remaining = bot.inventory.items().map(function (it) {
+    var remaining = playerItems().map(function (it) {
       return { name: String(it.name), count: it.count };
     });
     return JSON.stringify({ ok: true, deposited: deposited, errors: errors, chestItems: chestItems, remaining: remaining });
@@ -853,6 +861,53 @@ CHEST_DEPOSIT_JS = globalThis.eval("""(async function (bot, Vec3, x, y, z) {
     return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
   } finally {
     try { if (container) container.close(); } catch (e2) {}
+  }
+})""")
+
+DOOR_INFO_JS = globalThis.eval("""(function (bot, Vec3, x, y, z) {
+  try {
+    var orig = bot.__lumberjackOrigBlockAt || bot.blockAt.bind(bot);
+    var bx = Math.floor(x), by = Math.floor(y), bz = Math.floor(z);
+    var b = orig(new Vec3(bx, by, bz));
+    if (!b) return JSON.stringify({ ok: false, error: 'missing' });
+    var n = String(b.name || '');
+    if (!(/(^|_)door$/.test(n)) || n.indexOf('iron') >= 0 || n.indexOf('trapdoor') >= 0) {
+      return JSON.stringify({ ok: false, error: 'not a wooden door: ' + n });
+    }
+    var p = (typeof b.getProperties === 'function' ? b.getProperties() : b._properties) || {};
+    var open = p.open === true || p.open === 'true' || p.open === 1;
+    var facing = String(p.facing || '').toLowerCase();
+    var hinge = String(p.hinge || 'left').toLowerCase();
+    // Compute the doorway passage axis and the clear channel offset away from
+    // the 0.1875-thick swung-open door leaf (player half-width is 0.30).
+    var axis = (facing === 'east' || facing === 'west') ? 'x' : 'z';
+    var clearX = bx + 0.5;
+    var clearZ = bz + 0.5;
+    var altX = bx + 0.5;
+    var altZ = bz + 0.5;
+    if (axis === 'z') {
+      var leafWest = (facing === 'north' && hinge === 'left') || (facing === 'south' && hinge === 'right');
+      clearX = leafWest ? (bx + 0.62) : (bx + 0.38);
+      altX = leafWest ? (bx + 0.38) : (bx + 0.62);
+    } else {
+      var leafNorth = (facing === 'east' && hinge === 'left') || (facing === 'west' && hinge === 'right');
+      clearZ = leafNorth ? (bz + 0.62) : (bz + 0.38);
+      altZ = leafNorth ? (bz + 0.38) : (bz + 0.62);
+    }
+    return JSON.stringify({
+      ok: true,
+      name: n,
+      open: open,
+      facing: facing,
+      hinge: hinge,
+      axis: axis,
+      clearX: clearX,
+      clearZ: clearZ,
+      altX: altX,
+      altZ: altZ
+    });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
   }
 })""")
 
@@ -1056,10 +1111,12 @@ class BotContext:
         self.session_number = 0
         self.disconnected = False
         self.dead = False
+        self.awaiting_respawn = False
         self.death_count = 0
         self.spawn_count = 0
-        # Persistent home anchors survive reconnects within this process.
+        # Persistent home anchors survive reconnects and restarts via STATE_PATH.
         self.spawn_point = self.shared.get('spawn_point')
+        self.spawn_confirmed = bool(self.shared.get('spawn_confirmed', False))
         self.bed_pos = self.shared.get('bed_pos')
         self.chest_pos = self.shared.get('chest_pos')
         self.first_login_chatted = False
@@ -1070,6 +1127,8 @@ class BotContext:
         self.door_last_try = {}          # (x, y, z) -> last activate attempt
         self.failed_trees = {}           # rounded tree coord -> retry_after
         self.failed_drops = {}           # drop entity key -> retry_after
+        self.failed_beds = {}            # bed coord -> retry_after
+        self.failed_chests = {}          # chest coord -> retry_after
         self.replant_cooldown_until = 0.0
         self.last_surface_pos = None
         self.last_dry_land = None
@@ -1376,7 +1435,7 @@ def list_doors(ctx, max_distance=28.0):
     return list(unique.keys())
 
 
-def close_opened_doors(ctx, force=False):
+def close_opened_doors(ctx, force=False, target=None):
     """Close wooden doors the bot has walked past (only closing; pathfinder
     itself performs all opening via canOpenDoors/useOne)."""
     bot = ctx.bot
@@ -1400,14 +1459,28 @@ def close_opened_doors(ctx, force=False):
             continue
         # If the bot is physically standing in the doorway, do not shut it.
         if bx == key[0] and bz == key[2] and by in (key[1], key[1] + 1):
+            ctx.opened_doors[key] = ctx.opened_doors.get(key, now)
             continue
         door_center = (key[0] + 0.5, key[1] + 0.5, key[2] + 0.5)
         reach_d = dist3d((pos[0], pos[1] + 1.4, pos[2]), door_center)
         if reach_d > 4.1:
             continue
         d = math.hypot(pos[0] - door_center[0], pos[2] - door_center[2])
+        if d <= 2.1:
+            # Record that the bot passed right next to this open door.
+            ctx.opened_doors[key] = ctx.opened_doors.get(key, now)
+        if target is not None:
+            # Never slam a door shut while the bot is still heading toward it.
+            to_door_x = door_center[0] - pos[0]
+            to_door_z = door_center[2] - pos[2]
+            to_goal_x = target[0] - pos[0]
+            to_goal_z = target[1] - pos[2]
+            if (to_door_x * to_goal_x + to_door_z * to_goal_z) > 0.0:
+                continue
         if not force:
             if d <= 2.4:
+                continue
+            if key not in ctx.opened_doors:
                 continue
             if now - ctx.door_last_try.get(key, 0.0) < 1.0:
                 continue
@@ -1419,6 +1492,164 @@ def close_opened_doors(ctx, force=False):
         if toggle_door(ctx, key, False):
             ctx.opened_doors.pop(key, None)
             ctx.door_last_try.pop(key, None)
+
+
+def _walk_straight_to(ctx, tx, tz, door_y, stop_check, timeout_s, abort_check=None):
+    bot = ctx.bot
+    start = time.time()
+    stop_movement(bot)
+    try:
+        while time.time() - start < timeout_s:
+            if ctx.disconnected or ctx.dead:
+                return ('interrupted', 'disconnect')
+            if abort_check is not None:
+                r = abort_check()
+                if r:
+                    return ('interrupted', r)
+            pos = bot_pos(bot)
+            if pos is None:
+                break
+            if stop_check(pos):
+                return ('ok', None)
+            dx = tx - pos[0]
+            dz = tz - pos[2]
+            if math.hypot(dx, dz) < 0.08:
+                return ('ok', None)
+            yaw = math.atan2(-dx, dz)
+            try:
+                bot.look(yaw, 0, True)
+                bot.setControlState('sprint', False)
+                bot.setControlState('sneak', False)
+                bot.setControlState('forward', True)
+                bot.setControlState('jump', pos[1] < door_y - 0.15)
+            except Exception:
+                pass
+            time.sleep(0.06)
+    finally:
+        stop_movement(bot)
+    return ('timeout', None)
+
+
+def walk_through_blocking_door(ctx, gx, gz, abort_check=None, recent_doors=None):
+    """If the bot is stuck right next to or inside a wooden doorway on the way
+    to (gx, gz), open the door, align to the clear side away from the open door
+    leaf, step cleanly through, and close it behind the bot.
+    Returns ('crossed', key), ('interrupted', reason), or ('none', None).
+    """
+    bot = ctx.bot
+    pos = bot_pos(bot)
+    if pos is None:
+        return ('none', None)
+    now = time.time()
+    try:
+        doors = list_doors(ctx, 3.2)
+    except Exception:
+        return ('none', None)
+    if not doors:
+        return ('none', None)
+
+    candidates = []
+    for key in doors:
+        if recent_doors and now - recent_doors.get(key, 0.0) < 3.5:
+            continue
+        if abs(pos[1] - key[1]) > 1.6:
+            continue
+        d = dist2d(pos[0], pos[2], key[0] + 0.5, key[2] + 0.5)
+        if d <= 2.3:
+            candidates.append((d, key))
+    if not candidates:
+        return ('none', None)
+    candidates.sort(key=lambda item: item[0])
+
+    for d_door, key in candidates[:2]:
+        info = json_call(DOOR_INFO_JS, bot, Vec3, key[0], key[1], key[2], timeout=6)
+        if not info.get('ok'):
+            continue
+        axis = info.get('axis', 'z')
+        door_cx, door_cz = key[0] + 0.5, key[2] + 0.5
+        if axis == 'z':
+            if abs(gz - door_cz) > 0.4:
+                sign = 1.0 if gz > door_cz else -1.0
+            else:
+                sign = 1.0 if pos[2] < door_cz else -1.0
+            pos_along = pos[2]
+            door_c = door_cz
+        else:
+            if abs(gx - door_cx) > 0.4:
+                sign = 1.0 if gx > door_cx else -1.0
+            else:
+                sign = 1.0 if pos[0] < door_cx else -1.0
+            pos_along = pos[0]
+            door_c = door_cx
+
+        # Skip doors the bot has already clearly crossed toward the goal.
+        if sign * (pos_along - door_c) >= 0.75:
+            continue
+
+        if recent_doors is not None:
+            recent_doors[key] = time.time()
+        stop_pathfinder_raw(bot)
+        stop_movement(bot)
+        if not info.get('open'):
+            if not toggle_door(ctx, key, True):
+                continue
+
+        channels = [
+            (float(info.get('clearX', door_cx)), float(info.get('clearZ', door_cz))),
+            (float(info.get('altX', door_cx)), float(info.get('altZ', door_cz))),
+        ]
+        ctx.logger.log(
+            f'[door] doorway passthrough {info.get("name")} {key} axis={axis} '
+            f'facing={info.get("facing")} hinge={info.get("hinge")} sign={sign:+.0f} '
+            f'from={fmt_pos(pos)} target=({gx:.1f},{gz:.1f})'
+        )
+        for ch_idx, (ch_x, ch_z) in enumerate(channels):
+            if axis == 'z':
+                entry_x, entry_z = ch_x, door_cz - sign * 1.15
+                exit_x, exit_z = ch_x, door_cz + sign * 1.35
+            else:
+                entry_x, entry_z = door_cx - sign * 1.15, ch_z
+                exit_x, exit_z = door_cx + sign * 1.35, ch_z
+
+            # Step A: align to the clear side on the entry side of the doorway.
+            res_a = _walk_straight_to(
+                ctx, entry_x, entry_z, key[1],
+                lambda p: dist2d(p[0], p[2], entry_x, entry_z) <= 0.24,
+                timeout_s=1.2, abort_check=abort_check
+            )
+            if res_a[0] == 'interrupted':
+                return res_a
+
+            # Re-verify door is open before stepping through.
+            if door_open_state(ctx, key) is False:
+                toggle_door(ctx, key, True)
+
+            # Step B: walk straight through the clear side to the far side.
+            if axis == 'z':
+                crossed_fn = lambda p: sign * (p[2] - door_cz) >= 0.95
+            else:
+                crossed_fn = lambda p: sign * (p[0] - door_cx) >= 0.95
+            res_b = _walk_straight_to(
+                ctx, exit_x, exit_z, key[1], crossed_fn,
+                timeout_s=2.2, abort_check=abort_check
+            )
+            if res_b[0] == 'interrupted':
+                return res_b
+
+            p_after = bot_pos(bot)
+            if p_after is not None:
+                after_along = p_after[2] if axis == 'z' else p_after[0]
+                if sign * (after_along - door_c) >= 0.65:
+                    ctx.logger.log(
+                        f'[door] stepped through {key} (channel {ch_idx + 1}) -> {fmt_pos(p_after)}'
+                    )
+                    time.sleep(0.1)
+                    toggle_door(ctx, key, False)
+                    ctx.opened_doors.pop(key, None)
+                    ctx.door_last_try.pop(key, None)
+                    return ('crossed', key)
+        ctx.logger.log(f'[door] doorway passthrough did not clear {key}; pos={fmt_pos(bot_pos(bot))}')
+    return ('none', None)
 
 
 def set_nav_goal(ctx, goal):
@@ -1456,12 +1687,13 @@ def navigate_to(
     )
     last_progress = time.time()
     last_check_pos = bot_pos(bot)
+    recent_doors = {}
     reached = False
     while time.time() - start < timeout:
         if ctx.disconnected or ctx.dead:
             stop_pathfinder_raw(bot)
             if close_doors:
-                close_opened_doors(ctx, force=True)
+                close_opened_doors(ctx, force=True, target=(gx, gz))
             return ('interrupted', 'disconnect')
         if abort_check is not None:
             try:
@@ -1472,7 +1704,7 @@ def navigate_to(
             if reason:
                 stop_pathfinder_raw(bot)
                 if close_doors:
-                    close_opened_doors(ctx, force=False)
+                    close_opened_doors(ctx, force=False, target=(gx, gz))
                 ctx.logger.log(
                     f'[nav:{label}] interrupted by {reason} at {fmt_pos(bot_pos(bot))} '
                     f'after {time.time() - start:.1f}s'
@@ -1493,20 +1725,46 @@ def navigate_to(
             last_check_pos = pos
             last_progress = time.time()
         if close_doors:
-            close_opened_doors(ctx, force=False)
+            close_opened_doors(ctx, force=False, target=(gx, gz))
+        # If the bot stalls right next to/inside a wooden doorway (e.g. clipping
+        # the swung-open door leaf or stuck inside a closed door block), step
+        # cleanly through the clear side of the doorway and resume pathfinding.
+        if allow_doors and (time.time() - last_progress > 2.2):
+            dt_res = walk_through_blocking_door(
+                ctx, gx, gz, abort_check=abort_check, recent_doors=recent_doors
+            )
+            if dt_res[0] == 'interrupted':
+                stop_pathfinder_raw(bot)
+                return ('interrupted', dt_res[1])
+            if dt_res[0] == 'crossed':
+                last_check_pos = bot_pos(bot)
+                last_progress = time.time()
+                if not set_nav_goal(ctx, goal):
+                    return ('failed', 'goal_error')
+                continue
         status = ctx.path_status
         status_age = time.time() - ctx.path_status_time
         if status in ('noPath', 'timeout') and status_age > 0.6:
-            # Wooden doors are opened by pathfinder itself (canOpenDoors +
-            # useOne) and patched as passable in movement planning. If it
-            # still cannot find a path, retrying a lone door is pointless.
+            if allow_doors:
+                dt_res = walk_through_blocking_door(
+                    ctx, gx, gz, abort_check=abort_check, recent_doors=recent_doors
+                )
+                if dt_res[0] == 'interrupted':
+                    stop_pathfinder_raw(bot)
+                    return ('interrupted', dt_res[1])
+                if dt_res[0] == 'crossed':
+                    last_check_pos = bot_pos(bot)
+                    last_progress = time.time()
+                    if not set_nav_goal(ctx, goal):
+                        return ('failed', 'goal_error')
+                    continue
             ctx.logger.log(
                 f'[nav:{label}] pathfinder status={status} at {fmt_pos(pos)} d={d:.1f} '
                 f'(doors pathfinder-managed); aborting'
             )
             stop_pathfinder_raw(bot)
             if close_doors:
-                close_opened_doors(ctx, force=True)
+                close_opened_doors(ctx, force=True, target=(gx, gz))
             return ('failed', status)
         if time.time() - last_progress > 7.0:
             ctx.logger.log(
@@ -1515,12 +1773,12 @@ def navigate_to(
             )
             stop_pathfinder_raw(bot)
             if close_doors:
-                close_opened_doors(ctx, force=True)
+                close_opened_doors(ctx, force=True, target=(gx, gz))
             return ('failed', 'stuck')
         time.sleep(NAV_TICK)
     stop_pathfinder_raw(bot)
     if close_doors:
-        close_opened_doors(ctx, force=False)
+        close_opened_doors(ctx, force=False, target=(gx, gz))
     if reached:
         ctx.logger.log(
             f'[nav:{label}] reached {fmt_pos(bot_pos(bot))} in {time.time() - start:.1f}s'
@@ -1531,7 +1789,7 @@ def navigate_to(
         f'{fmt_pos(bot_pos(bot))} last_status={ctx.path_status!r}'
     )
     if close_doors:
-        close_opened_doors(ctx, force=True)
+        close_opened_doors(ctx, force=True, target=(gx, gz))
     return ('failed', 'timeout')
 
 
@@ -1853,55 +2111,118 @@ def interrupt_reason(ctx, check_time=True):
 # ---------------------------------------------------------------------------
 # Home base discovery, chest storage, bed/sleep
 # ---------------------------------------------------------------------------
-def ensure_bed(ctx, max_distance=64.0):
-    bot = ctx.bot
-    if ctx.bed_pos is not None:
-        b = safe_block_at(bot, ctx.bed_pos[0], ctx.bed_pos[1], ctx.bed_pos[2])
-        n = block_name(b)
-        if n and (n == 'bed' or n.endswith('_bed')):
-            return ctx.bed_pos
+def _mark_bed_failed(ctx, bed_coord, seconds=600.0):
+    """Cool down a bed (and its adjacent half) when it is occupied/unreachable."""
+    if bed_coord is None:
+        return
+    until = time.time() + seconds
+    bx, by, bz = bed_coord
+    for dx in (-1, 0, 1):
+        for dz in (-1, 0, 1):
+            ctx.failed_beds[(bx + dx, by, bz + dz)] = until
+    if ctx.bed_pos == bed_coord or (
+        ctx.bed_pos is not None
+        and abs(ctx.bed_pos[0] - bx) <= 1
+        and ctx.bed_pos[1] == by
+        and abs(ctx.bed_pos[2] - bz) <= 1
+    ):
         ctx.bed_pos = None
         ctx.shared.pop('bed_pos', None)
+
+
+def ensure_bed(ctx, max_distance=64.0):
+    bot = ctx.bot
+    now = time.time()
+    if ctx.bed_pos is not None:
+        if now < ctx.failed_beds.get(ctx.bed_pos, 0.0):
+            ctx.bed_pos = None
+            ctx.shared.pop('bed_pos', None)
+        else:
+            b = safe_block_at(bot, ctx.bed_pos[0], ctx.bed_pos[1], ctx.bed_pos[2])
+            if b is None:
+                # Chunk not loaded yet (bot is far from home); keep remembered bed.
+                return ctx.bed_pos
+            n = block_name(b)
+            if n and (n == 'bed' or n.endswith('_bed')):
+                return ctx.bed_pos
+            ctx.bed_pos = None
+            ctx.shared.pop('bed_pos', None)
     coords = find_block_coords(ctx, 'beds', max_distance, 200)
     if not coords:
         ctx.logger.log(f'[bed] no bed found within {max_distance:.0f} blocks at {fmt_pos(bot_pos(bot))}')
         return None
-    anchor = ctx.spawn_point if ctx.spawn_point is not None else bot_pos(bot)
-    if anchor is None:
-        ctx.bed_pos = coords[0]
+    usable = [c for c in coords if now >= ctx.failed_beds.get(c, 0.0)]
+    if not usable:
+        usable = coords
+    if ctx.spawn_confirmed and ctx.spawn_point is not None:
+        anchor = ctx.spawn_point
     else:
-        coords.sort(key=lambda c: dist2d(c[0] + 0.5, c[2] + 0.5, anchor[0], anchor[2]))
-        ctx.bed_pos = coords[0]
+        anchor = bot_pos(bot) or ctx.spawn_point
+    if anchor is None:
+        ctx.bed_pos = usable[0]
+    else:
+        # Prefer beds on the same elevation as the respawn/bot anchor so
+        # underground or different-floor beds are not picked over home beds.
+        usable.sort(
+            key=lambda c: dist2d(c[0] + 0.5, c[2] + 0.5, anchor[0], anchor[2])
+            + abs(c[1] - anchor[1]) * 15.0
+        )
+        ctx.bed_pos = usable[0]
     ctx.shared['bed_pos'] = ctx.bed_pos
     ctx.logger.log(
         f'[bed] nearest bed to spawn at {ctx.bed_pos} ({cur_name(ctx, ctx.bed_pos)})'
     )
+    if ctx.spawn_confirmed:
+        save_home_state(ctx)
     return ctx.bed_pos
 
 
 def ensure_chest(ctx, max_distance=64.0):
     bot = ctx.bot
+    now = time.time()
     if ctx.chest_pos is not None:
-        b = safe_block_at(bot, ctx.chest_pos[0], ctx.chest_pos[1], ctx.chest_pos[2])
-        n = block_name(b)
-        if n in ('chest', 'trapped_chest', 'barrel'):
-            return ctx.chest_pos
-        ctx.chest_pos = None
-        ctx.shared.pop('chest_pos', None)
+        if now < ctx.failed_chests.get(ctx.chest_pos, 0.0):
+            ctx.chest_pos = None
+            ctx.shared.pop('chest_pos', None)
+        else:
+            b = safe_block_at(bot, ctx.chest_pos[0], ctx.chest_pos[1], ctx.chest_pos[2])
+            if b is None:
+                # Chunk not loaded yet (bot is far from home); keep remembered chest.
+                return ctx.chest_pos
+            n = block_name(b)
+            if n in ('chest', 'trapped_chest', 'barrel'):
+                return ctx.chest_pos
+            ctx.chest_pos = None
+            ctx.shared.pop('chest_pos', None)
     coords = find_block_coords(ctx, 'chests', max_distance, 200)
     if not coords:
         ctx.logger.log(f'[chest] no chest found within {max_distance:.0f} blocks at {fmt_pos(bot_pos(bot))}')
         return None
-    anchor = ctx.spawn_point if ctx.spawn_point is not None else bot_pos(bot)
-    if anchor is None:
-        ctx.chest_pos = coords[0]
+    usable = [c for c in coords if now >= ctx.failed_chests.get(c, 0.0)]
+    if not usable:
+        usable = coords
+    # Anchor chest selection to the bot's bed first (home chest next to bed),
+    # then confirmed respawn point, then current position.
+    if ctx.bed_pos is not None:
+        anchor = (ctx.bed_pos[0] + 0.5, float(ctx.bed_pos[1]), ctx.bed_pos[2] + 0.5)
+    elif ctx.spawn_point is not None:
+        anchor = ctx.spawn_point
     else:
-        coords.sort(key=lambda c: dist2d(c[0] + 0.5, c[2] + 0.5, anchor[0], anchor[2]))
-        ctx.chest_pos = coords[0]
+        anchor = bot_pos(bot)
+    if anchor is None:
+        ctx.chest_pos = usable[0]
+    else:
+        usable.sort(
+            key=lambda c: dist2d(c[0] + 0.5, c[2] + 0.5, anchor[0], anchor[2])
+            + abs(c[1] - anchor[1]) * 15.0
+        )
+        ctx.chest_pos = usable[0]
     ctx.shared['chest_pos'] = ctx.chest_pos
     ctx.logger.log(
         f'[chest] nearest chest to spawn at {ctx.chest_pos} ({cur_name(ctx, ctx.chest_pos)})'
     )
+    if ctx.spawn_confirmed:
+        save_home_state(ctx)
     return ctx.chest_pos
 
 
@@ -1935,6 +2256,7 @@ def store_inventory_in_chest(ctx):
     Returns None on success/attempt or an interruption reason string.
     """
     bot = ctx.bot
+    ctx.last_chest_ok = False
     ensure_chest(ctx, 64.0)
     if ctx.chest_pos is None:
         ctx.logger.log('[chest] cannot store: no chest found near spawn')
@@ -1946,24 +2268,40 @@ def store_inventory_in_chest(ctx):
     pos = bot_pos(bot)
     if pos is None:
         return 'disconnect'
-    if dist3d(pos, (cx + 0.5, cy, cz + 0.5)) > 3.2:
+    for nav_try in range(2):
+        pos = bot_pos(bot)
+        if pos is None:
+            return 'disconnect'
+        if dist3d(pos, (cx + 0.5, cy, cz + 0.5)) <= 3.2:
+            break
         res = navigate_to(
-            ctx, cx, cy, cz, goal_range=2.0, timeout=20.0, allow_doors=True,
+            ctx, cx, cy, cz, goal_range=2.0, timeout=22.0, allow_doors=True,
             abort_check=make_abort_check(ctx, check_time=False), label='chest'
         )
         if res[0] == 'interrupted':
             return res[1]
-        if res[0] != 'ok':
-            pos2 = bot_pos(bot)
-            if pos2 is None or dist3d(pos2, (cx + 0.5, cy, cz + 0.5)) > 4.5:
-                ctx.logger.log(
-                    f'[chest] FAILED to reach chest at {ctx.chest_pos}; pos={fmt_pos(pos2)}'
-                )
-                return None
+        pos2 = bot_pos(bot)
+        if pos2 is not None and dist3d(pos2, (cx + 0.5, cy, cz + 0.5)) <= 4.2:
+            break
+        if nav_try == 0:
+            ctx.logger.log(
+                f'[chest] retry reaching chest at {ctx.chest_pos}; pos={fmt_pos(pos2)}'
+            )
+    pos_final = bot_pos(bot)
+    if pos_final is None or dist3d(pos_final, (cx + 0.5, cy, cz + 0.5)) > 4.5:
+        ctx.logger.log(
+            f'[chest] FAILED to reach chest at {ctx.chest_pos}; pos={fmt_pos(pos_final)}'
+        )
+        if not ctx.spawn_confirmed and ctx.chest_pos is not None:
+            ctx.failed_chests[ctx.chest_pos] = time.time() + 300.0
+            ctx.chest_pos = None
+            ctx.shared.pop('chest_pos', None)
+        return None
     result = json_call(CHEST_DEPOSIT_JS, bot, Vec3, cx, cy, cz, timeout=45)
     if not result.get('ok'):
         ctx.logger.log(f'[chest] deposit FAILED: {result.get("error")}')
         return None
+    ctx.last_chest_ok = True
     deposited = result.get('deposited') or []
     errors = result.get('errors') or []
     chest_items = result.get('chestItems') or []
@@ -2045,6 +2383,11 @@ def attempt_sleep(ctx):
                     f'[bed] sleep accepted on {coord}; isSleeping={sleeping} '
                     f'{env_brief(read_env(ctx))}'
                 )
+                # Sleeping in a bed sets the player's personal respawn point.
+                confirm_respawn_point(
+                    ctx, (coord[0] + 0.5, float(coord[1]), coord[2] + 0.5),
+                    'sleep', bed_coord=coord
+                )
                 return True, None, coord
             err = str(res.get('error') or 'sleep failed')
             last_error = err
@@ -2069,20 +2412,31 @@ def attempt_sleep(ctx):
                 or 'possible' in low or 'now' in low):
             # Time/weather refusal: other bed halves will not help.
             return False, last_error, coord
-        if ('monsters nearby' in low or 'occupied' in low
-                or 'not sleeping' in low or 'already sleeping' in low):
+        if 'occupied' in low:
+            if not ctx.spawn_confirmed:
+                ctx.logger.log(f'[bed] unconfirmed bed {bed} is occupied; trying another bed')
+                _mark_bed_failed(ctx, bed, 600.0)
+            return False, last_error, coord
+        if ('monsters nearby' in low or 'not sleeping' in low or 'already sleeping' in low):
             return False, last_error, coord
         # Try the other half for structural errors.
         time.sleep(0.25)
+    low_last = last_error.lower()
+    if not ctx.spawn_confirmed and ('cant click' in low_last or 'too far' in low_last):
+        ctx.logger.log(f'[bed] unconfirmed bed {bed} unreachable ({last_error}); cooling down')
+        _mark_bed_failed(ctx, bed, 600.0)
     return False, last_error, None
 
 
 def wait_for_sleep_window(ctx):
     """Wait near the bed until vanilla allows sleep or weather clears.
+    If not yet next to the bed (e.g., still outside the house), retry
+    navigating inside while waiting instead of standing outside the door.
     Returns 'ready', 'weather_clear', or an interruption reason.
     """
     start = time.time()
     last_log = 0.0
+    last_bed_retry = 0.0
     while not ctx.disconnected and not ctx.dead:
         r = interrupt_reason(ctx, check_time=False)
         if r:
@@ -2097,6 +2451,24 @@ def wait_for_sleep_window(ctx):
             )
             return 'weather_clear'
         now = time.time()
+        bed = ctx.bed_pos
+        pos = bot_pos(ctx.bot)
+        if bed is not None and pos is not None and (now - last_bed_retry) >= 6.0:
+            if dist3d(pos, (bed[0] + 0.5, bed[1], bed[2] + 0.5)) > 4.2:
+                last_bed_retry = now
+                ctx.logger.log(
+                    f'[bed] still away from bed at {fmt_pos(pos)} while waiting; '
+                    'retrying navigation to bed'
+                )
+                nres = navigate_to(
+                    ctx, bed[0], bed[1], bed[2], goal_range=1.8, timeout=15.0,
+                    allow_doors=True, abort_check=make_abort_check(ctx, False),
+                    label='wait_bed'
+                )
+                if nres[0] == 'interrupted':
+                    return nres[1]
+                close_opened_doors(ctx, force=True)
+                continue
         if now - last_log >= 5.0:
             ctx.logger.log(
                 f'[bed] waiting for sleep window at {fmt_pos(bot_pos(ctx.bot))} '
@@ -2178,9 +2550,23 @@ def morning_routine(ctx):
             time.sleep(0.3)
     except Exception:
         pass
+    wake_pos = bot_pos(bot)
     ctx.logger.log(
-        f'[morning] leaving bed at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}'
+        f'[morning] leaving bed at {fmt_pos(wake_pos)} {env_brief(read_env(ctx))}'
     )
+    if wake_pos is not None and ctx.bed_pos is not None:
+        if dist2d(wake_pos[0], wake_pos[2], ctx.bed_pos[0] + 0.5, ctx.bed_pos[2] + 0.5) <= 5.0:
+            confirm_respawn_point(ctx, wake_pos, 'morning_wake', bed_coord=ctx.bed_pos)
+    # First thing in the morning: place any held items in the nearest chest
+    # before heading back out to work.
+    inv = inventory_counts(bot)
+    if inv:
+        ctx.logger.log(f'[morning] storing held items in chest first thing: {inv}')
+        r = store_inventory_in_chest(ctx)
+        if r:
+            ctx.logger.log(f'[morning] chest storage interrupted by {r}')
+    else:
+        ctx.logger.log('[morning] inventory empty; nothing to store in chest')
     bot_chat(ctx, "Good morning! I'm up and heading out to wander and chop trees.")
     ctx.spoken_done_episode = False
     ctx.after_return_hide = False
@@ -2949,6 +3335,19 @@ def do_wander(ctx):
     return 'disconnect'
 
 
+def _home_indoor_anchor(ctx):
+    """Prefer the indoor bed/chest anchor when known so the bot waits/hides
+    inside the house rather than standing outside if spawn_point was outdoors.
+    """
+    bed = ensure_bed(ctx, 64.0)
+    if bed is not None:
+        return (bed[0] + 0.5, float(bed[1]), bed[2] + 0.5)
+    chest = ensure_chest(ctx, 64.0)
+    if chest is not None:
+        return (chest[0] + 0.5, float(chest[1]), chest[2] + 0.5)
+    return ctx.spawn_point
+
+
 def do_return_sequence(ctx):
     bot = ctx.bot
     ctx.logger.log(f'[mode] RETURN start at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}')
@@ -2959,11 +3358,11 @@ def do_return_sequence(ctx):
         ctx.logger.log('[return] done-working chat already sent for this episode')
 
     abort_no_time = make_abort_check(ctx, check_time=False)
-    # 1. Walk to spawn location.
+    # 1. Walk back to the spawn/home area first when far away.
     if ctx.spawn_point is not None:
         sx, sy, sz = ctx.spawn_point
         pos = bot_pos(bot)
-        if pos is None or dist2d(pos[0], pos[2], sx, sz) > 2.5:
+        if pos is None or dist2d(pos[0], pos[2], sx, sz) > 12.0:
             ctx.logger.log(f'[return] walking to spawn at {fmt_pos(ctx.spawn_point)}')
             res = navigate_to(
                 ctx, sx, sy, sz, goal_range=2.5, timeout=45.0, allow_doors=True,
@@ -2977,33 +3376,38 @@ def do_return_sequence(ctx):
                     'continuing to chest/bed attempt'
                 )
         else:
-            ctx.logger.log(f'[return] already at spawn area {fmt_pos(pos)}')
+            ctx.logger.log(f'[return] already near spawn area {fmt_pos(pos)}')
     else:
         ctx.logger.log('[return] no spawn point recorded; skipping spawn walk')
-
-    close_opened_doors(ctx, force=True)
 
     # 2. Store everything in nearest chest and announce chest contents.
     r = store_inventory_in_chest(ctx)
     if r:
         return r
 
-    # 3. Go to bed approximately at spawn and sleep through night.
+    # 3. Walk inside to the bed near spawn before waiting for the sleep window.
     bed = ensure_bed(ctx, 64.0)
     if bed is None:
         ctx.logger.log('[return] no bed available near spawn; cannot sleep')
         bot_chat(ctx, "I couldn't find my bed near spawn to sleep.")
         return 'bed_missing'
-    pos = bot_pos(bot)
-    if pos is None or dist3d(pos, (bed[0] + 0.5, bed[1], bed[2] + 0.5)) > 4.0:
+    for bed_try in range(2):
+        pos = bot_pos(bot)
+        if pos is not None and dist3d(pos, (bed[0] + 0.5, bed[1], bed[2] + 0.5)) <= 3.5:
+            break
         res = navigate_to(
             ctx, bed[0], bed[1], bed[2], goal_range=1.8, timeout=20.0,
             allow_doors=True, abort_check=abort_no_time, label='return_bed'
         )
         if res[0] == 'interrupted':
             return res[1]
-        if res[0] != 'ok':
-            ctx.logger.log(f'[return] bed navigation failed at {fmt_pos(bot_pos(bot))}')
+        if res[0] == 'ok':
+            break
+        ctx.logger.log(
+            f'[return] bed navigation attempt {bed_try + 1} failed at {fmt_pos(bot_pos(bot))}'
+        )
+    close_opened_doors(ctx, force=True)
+
     window = wait_for_sleep_window(ctx)
     if window in ('creeper', 'disconnect'):
         return window
@@ -3012,6 +3416,14 @@ def do_return_sequence(ctx):
     if window == 'timeout':
         ctx.logger.log('[return] timed out waiting for sleep window')
         return 'sleep_denied'
+
+    # 4. Last thing before sleeping: make sure any remaining items are stored.
+    if inventory_counts(bot):
+        ctx.logger.log('[return] storing remaining items in chest last thing before sleep')
+        r2 = store_inventory_in_chest(ctx)
+        if r2:
+            return r2
+
     ok, err, coord = attempt_sleep(ctx)
     if not ok:
         if err and err.startswith('interrupted:'):
@@ -3036,19 +3448,20 @@ def do_hide(ctx):
     )
     bot_chat(ctx, "It's too dark outside and I can't sleep yet. Waiting at spawn.")
     abort_no_time = make_abort_check(ctx, check_time=False)
-    if ctx.spawn_point is not None:
-        sx, sy, sz = ctx.spawn_point
+    anchor = _home_indoor_anchor(ctx)
+    if anchor is not None:
+        sx, sy, sz = anchor
         pos = bot_pos(bot)
         if pos is None or dist2d(pos[0], pos[2], sx, sz) > 2.5:
             res = navigate_to(
-                ctx, sx, sy, sz, goal_range=2.5, timeout=35.0, allow_doors=True,
-                abort_check=abort_no_time, label='hide_spawn'
+                ctx, sx, sy, sz, goal_range=2.2, timeout=35.0, allow_doors=True,
+                abort_check=abort_no_time, label='hide_home'
             )
             if res[0] == 'interrupted':
                 return res[1]
             if res[0] != 'ok':
                 ctx.logger.log(
-                    f'[hide] could not reach spawn cleanly at {fmt_pos(bot_pos(bot))}'
+                    f'[hide] could not reach home cleanly at {fmt_pos(bot_pos(bot))}'
                 )
     close_opened_doors(ctx, force=True)
     start = time.time()
@@ -3065,6 +3478,12 @@ def do_hide(ctx):
             if env['sleep_ok']:
                 if now - last_sleep_try >= 4.0:
                     last_sleep_try = now
+                    # Last thing before sleeping: deposit any remaining items.
+                    if inventory_counts(bot):
+                        ctx.logger.log('[hide] storing remaining items in chest before sleep')
+                        r_chest = store_inventory_in_chest(ctx)
+                        if r_chest:
+                            return r_chest
                     ok, err, coord = attempt_sleep(ctx)
                     if ok:
                         wake = wait_through_night(ctx)
@@ -3078,15 +3497,16 @@ def do_hide(ctx):
                         if err and err.startswith('interrupted:'):
                             return err.split(':', 1)[1]
                         ctx.logger.log(f'[hide] sleep attempt denied: {err}')
-                    # Return to the spawn hiding spot between sleep attempts.
-                    if ctx.spawn_point is not None and not ctx.disconnected and not ctx.dead:
-                        sx, sy, sz = ctx.spawn_point
+                    # Return to the indoor home hiding spot between sleep attempts.
+                    anchor = _home_indoor_anchor(ctx)
+                    if anchor is not None and not ctx.disconnected and not ctx.dead:
+                        sx, sy, sz = anchor
                         pnow = bot_pos(bot)
                         if pnow is None or dist2d(pnow[0], pnow[2], sx, sz) > 2.8:
                             rres = navigate_to(
-                                ctx, sx, sy, sz, goal_range=2.5, timeout=30.0,
+                                ctx, sx, sy, sz, goal_range=2.2, timeout=30.0,
                                 allow_doors=True, abort_check=abort_no_time,
-                                label='hide_spawn_again'
+                                label='hide_home_again'
                             )
                             if rres[0] == 'interrupted':
                                 return rres[1]
@@ -3095,6 +3515,11 @@ def do_hide(ctx):
                 ctx.logger.log(
                     f'[hide] daylight/weather better after {now - start:.1f}s; resuming'
                 )
+                if inventory_counts(bot):
+                    ctx.logger.log('[hide] storing held items in chest first thing in morning')
+                    r_chest = store_inventory_in_chest(ctx)
+                    if r_chest:
+                        return r_chest
                 bot_chat(ctx, "Morning is here. Heading back out to wander and chop trees.")
                 ctx.spoken_done_episode = False
                 ctx.after_return_hide = False
@@ -3178,29 +3603,46 @@ def run_bot(logger, session_number, shared):
     @On(bot, 'spawn')
     def on_spawn(*args):
         ctx.spawn_count += 1
+        was_respawn = bool(ctx.awaiting_respawn or ctx.dead)
         ctx.dead = False
+        ctx.awaiting_respawn = False
         pos = bot_pos(bot)
-        if pos is not None and ctx.spawn_point is None:
+        if was_respawn and pos is not None:
+            # Post-death respawn: server places us at our true respawn point
+            # (next to our bed). Update and persist it immediately.
+            confirm_respawn_point(ctx, pos, 'respawn_after_death', reset_anchors=True)
+            logger.log(
+                f'[event] respawn spawn #{ctx.spawn_count} at {fmt_pos(pos)} '
+                f'{env_brief(read_env(ctx))}'
+            )
+        elif pos is not None and ctx.spawn_point is None:
+            # No persisted respawn point yet: use login position only
+            # provisionally until anchored to a bed, sleep, or post-death respawn.
             ctx.spawn_point = pos
+            ctx.spawn_confirmed = False
             ctx.shared['spawn_point'] = pos
             logger.log(
-                f'[event] first spawn #{ctx.spawn_count} at {fmt_pos(pos)} '
-                f'{env_brief(read_env(ctx))}'
+                f'[event] first login spawn #{ctx.spawn_count} at {fmt_pos(pos)} '
+                f'(provisional until bed/respawn confirmed) {env_brief(read_env(ctx))}'
             )
         else:
             logger.log(
-                f'[event] spawn #{ctx.spawn_count} at {fmt_pos(pos)} '
-                f'{env_brief(read_env(ctx))}'
+                f'[event] login spawn #{ctx.spawn_count} at {fmt_pos(pos)} '
+                f'(keeping home respawn={fmt_pos(ctx.spawn_point)} '
+                f'confirmed={ctx.spawn_confirmed}) {env_brief(read_env(ctx))}'
             )
         spawned.set()
 
     @On(bot, 'respawn')
     def on_respawn(*args):
+        if ctx.death_count > 0 or ctx.dead:
+            ctx.awaiting_respawn = True
         logger.log(f'[event] respawn packet at {fmt_pos(bot_pos(bot))} deaths={ctx.death_count}')
 
     @On(bot, 'death')
     def on_death(*args):
         ctx.dead = True
+        ctx.awaiting_respawn = True
         ctx.death_count += 1
         stop_pathfinder_raw(bot)
         stop_movement(bot)
@@ -3219,7 +3661,12 @@ def run_bot(logger, session_number, shared):
 
     @On(bot, 'spawnReset')
     def on_spawn_reset(*args):
-        logger.log('[event] spawnReset (bed unavailable/reset)')
+        logger.log('[event] spawnReset (bed unavailable/reset); clearing saved bed anchor')
+        ctx.bed_pos = None
+        ctx.spawn_confirmed = False
+        ctx.shared.pop('bed_pos', None)
+        ctx.shared['spawn_confirmed'] = False
+        save_home_state(ctx)
 
     @On(bot, 'messagestr')
     def on_messagestr(*args):
@@ -3311,8 +3758,23 @@ def run_bot(logger, session_number, shared):
             bot_chat(ctx, "Hello! I'm online and heading out to wander and chop trees.")
             ctx.first_login_chatted = True
         ensure_bed(ctx, 64.0)
+        if not ctx.spawn_confirmed and ctx.bed_pos is not None:
+            # Anchor provisional spawn to the discovered bed rather than the
+            # arbitrary login coordinates until a real sleep/respawn confirms it.
+            bed_anchor = (ctx.bed_pos[0] + 0.5, float(ctx.bed_pos[1]), ctx.bed_pos[2] + 0.5)
+            ctx.spawn_point = bed_anchor
+            ctx.shared['spawn_point'] = bed_anchor
+            logger.log(f'[home] anchored provisional spawn to bed at {fmt_pos(bed_anchor)}')
         ensure_chest(ctx, 64.0)
         update_position_tracking(ctx)
+        # If starting a daytime shift with leftover non-sapling items in
+        # inventory, deposit them in the chest near spawn first.
+        start_env = read_env(ctx)
+        start_inv = inventory_counts(bot)
+        if (not start_env['return_time'] and not start_env['too_dark']
+                and any(not is_sapling_name(k) for k in start_inv)):
+            logger.log(f'[startup] storing leftover items in chest before heading out: {start_inv}')
+            store_inventory_in_chest(ctx)
 
         mode = 'WANDER'
         while not disconnected.is_set():
@@ -3325,6 +3787,8 @@ def run_bot(logger, session_number, shared):
                 logger.log(
                     f'[main] respawned at {fmt_pos(bot_pos(bot))} {env_brief(read_env(ctx))}'
                 )
+                ensure_bed(ctx, 64.0)
+                ensure_chest(ctx, 64.0)
                 mode = 'WANDER'
                 ctx.spoken_done_episode = False
                 ctx.after_return_hide = False
@@ -3440,10 +3904,107 @@ def run_bot(logger, session_number, shared):
         logger.log(f'[cleanup] session {session_number} finished')
 
 
+def home_state_key():
+    return f'{HOST}:{PORT}:{str(USERNAME).lower()}'
+
+
+def load_home_state(logger):
+    """Load persisted respawn/bed/chest home anchors from STATE_PATH."""
+    shared = {}
+    if not os.path.exists(STATE_PATH):
+        return shared
+    try:
+        with open(STATE_PATH, 'r', encoding='utf-8') as handle:
+            data = json.load(handle)
+        entry = data.get(home_state_key()) if isinstance(data, dict) else None
+        if not isinstance(entry, dict):
+            return shared
+        sp = entry.get('spawn_point')
+        if isinstance(sp, (list, tuple)) and len(sp) == 3:
+            shared['spawn_point'] = (float(sp[0]), float(sp[1]), float(sp[2]))
+        bp = entry.get('bed_pos')
+        if isinstance(bp, (list, tuple)) and len(bp) == 3:
+            shared['bed_pos'] = (int(bp[0]), int(bp[1]), int(bp[2]))
+        cp = entry.get('chest_pos')
+        if isinstance(cp, (list, tuple)) and len(cp) == 3:
+            shared['chest_pos'] = (int(cp[0]), int(cp[1]), int(cp[2]))
+        shared['spawn_confirmed'] = bool(entry.get('spawn_confirmed', False))
+        logger.log(
+            f'[home] loaded persisted home state: spawn={fmt_pos(shared.get("spawn_point"))} '
+            f'bed={shared.get("bed_pos")} chest={shared.get("chest_pos")} '
+            f'confirmed={shared.get("spawn_confirmed")}'
+        )
+    except Exception as exc:
+        logger.log(f'[home] failed to load state from {STATE_PATH}: {exc}')
+    return shared
+
+
+def save_home_state(ctx):
+    """Persist confirmed respawn/bed/chest anchors to STATE_PATH."""
+    if not ctx.spawn_confirmed and ctx.bed_pos is None:
+        return
+    try:
+        data = {}
+        if os.path.exists(STATE_PATH):
+            try:
+                with open(STATE_PATH, 'r', encoding='utf-8') as handle:
+                    loaded = json.load(handle)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data[home_state_key()] = {
+            'spawn_point': list(ctx.spawn_point) if ctx.spawn_point is not None else None,
+            'bed_pos': list(ctx.bed_pos) if ctx.bed_pos is not None else None,
+            'chest_pos': list(ctx.chest_pos) if ctx.chest_pos is not None else None,
+            'spawn_confirmed': bool(ctx.spawn_confirmed),
+            'updated_at': datetime.datetime.now().isoformat(),
+        }
+        tmp_path = STATE_PATH + '.tmp'
+        with open(tmp_path, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle, indent=2)
+        os.replace(tmp_path, STATE_PATH)
+    except Exception as exc:
+        ctx.logger.log(f'[home] failed to save state to {STATE_PATH}: {exc}')
+
+
+def confirm_respawn_point(ctx, pos, reason, bed_coord=None, reset_anchors=False):
+    """Record a verified respawn point (from post-death respawn or sleeping in
+    a bed) and persist it so future logins keep the true home respawn."""
+    if pos is None:
+        return
+    sp = (float(pos[0]), float(pos[1]), float(pos[2]))
+    ctx.spawn_point = sp
+    ctx.spawn_confirmed = True
+    ctx.shared['spawn_point'] = sp
+    ctx.shared['spawn_confirmed'] = True
+    if reset_anchors:
+        ctx.bed_pos = None
+        ctx.chest_pos = None
+        ctx.shared.pop('bed_pos', None)
+        ctx.shared.pop('chest_pos', None)
+        ctx.failed_beds.clear()
+        ctx.failed_chests.clear()
+    if bed_coord is not None:
+        bc = (int(bed_coord[0]), int(bed_coord[1]), int(bed_coord[2]))
+        ctx.bed_pos = bc
+        ctx.shared['bed_pos'] = bc
+        if ctx.chest_pos is not None and dist2d(
+            ctx.chest_pos[0] + 0.5, ctx.chest_pos[2] + 0.5, bc[0] + 0.5, bc[2] + 0.5
+        ) > 20.0:
+            ctx.chest_pos = None
+            ctx.shared.pop('chest_pos', None)
+    ctx.logger.log(
+        f'[home] confirmed respawn point ({reason}): spawn={fmt_pos(sp)} '
+        f'bed={ctx.bed_pos} chest={ctx.chest_pos}'
+    )
+    save_home_state(ctx)
+
+
 def main():
     logger = MissionLogger(LOG_PATH)
     logger.section(f'BradLumberjackV1 process start {datetime.datetime.now().isoformat()}')
-    shared = {}
+    shared = load_home_state(logger)
     session = 0
     while True:
         session += 1
