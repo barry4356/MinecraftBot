@@ -8,8 +8,8 @@ stores its haul in the nearest chest, and sleeps through the night.
 
 - **Daytime wandering**
   - Chats a greeting after the first login/spawn and again when leaving bed in the morning.
-  - Responds to chat when addressed by name/alias or whispered to, replying with varying
-    jibberish phrases (e.g. `erkin-berkin`, `flible-flable`, `biblydidly!`).
+  - Responds to chat when addressed by name/alias or whispered to, quoting random pop
+    song lyrics from various artists.
   - Picks surface-only targets within 200 blocks of spawn/bed, avoiding water and tunnels.
   - Uses `mineflayer-pathfinder` with digging, pillaring, and parkour disabled, while
     letting the pathfinder handle wooden doors directly (`canOpenDoors` plus wooden door
@@ -95,8 +95,8 @@ stores its haul in the nearest chest, and sleeps through the night.
 - Chest deposits read live player slots from the open container (`container.items()`)
   instead of stale `bot.inventory.items()`, avoiding duplicate-pass slot errors.
 - Chat responses use Mineflayer `chat`/`whisper` events, matching the bot's username
-  and a small alias list as whole words, ignoring its own messages, and choosing a
-  jibberish reply that has not been used in the last few responses.
+  and a small alias list as whole words, ignoring its own messages, and quoting a
+  random pop song lyric that has not been used in the last few responses.
 - A small state loop switches between `WANDER`, `RETURN`, `HIDE`, and sleep handling.
   Blocking actions poll abort conditions so creepers, nightfall, storms, darkness, death,
   and disconnects interrupt work promptly.

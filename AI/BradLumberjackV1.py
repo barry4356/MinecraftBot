@@ -83,22 +83,32 @@ SAPLING_MIN_SPACING = 4.0          # min horizontal gap between saplings/trunks
 SAPLING_MIN_SPAWN_DISTANCE = 18.0  # keep new saplings this far from spawn
 SAPLING_SEARCH_RADII = (32.0, 52.0)
 
-# Varying jibberish replies when someone addresses the bot in chat.
-JIBBERISH_REPLIES = (
-    'erkin-berkin',
-    'flible-flable',
-    'biblydidly!',
-    'snorkle-borkle',
-    'wibble-wobble',
-    'zibble-zabble',
-    'floopy-doopy',
-    'rumbly-tumbly',
-    'jibber-jabber',
-    'mibbly-mobbly!',
-    'bumble-fumble',
-    'skippy-flippy',
-    'tinkle-tonkle',
-    'wacky-flacky',
+# Varying pop song lyric replies when someone addresses the bot in chat.
+POP_LYRIC_REPLIES = (
+    "Don't go chasing waterfalls, please stick to the rivers and the lakes that you're used to.",
+    "Never gonna give you up, never gonna let you down.",
+    "Hey, I just met you, and this is crazy, but here's my number, so call me, maybe.",
+    "Is it too late now to say sorry?",
+    "Cause the players gonna play, play, play, play, play, and the haters gonna hate, hate, hate, hate, hate.",
+    "Oops!... I did it again, I played with your heart, got lost in the game.",
+    "Tell me why, ain't nothing but a heartache.",
+    "Oh, I wanna dance with somebody, I wanna feel the heat with somebody.",
+    "If you wanna be my lover, you gotta get with my friends.",
+    "Oh, girls just wanna have fun!",
+    "You can dance, you can jive, having the time of your life.",
+    "You can stand under my umbrella, ella, ella, eh, eh, eh.",
+    "Cause baby, you're a firework, come on, show 'em what you're worth.",
+    "Don't believe me, just watch!",
+    "All the single ladies, now put your hands up!",
+    "Can't read my, can't read my, no he can't read my poker face.",
+    "Ooh, I'm blinded by the lights!",
+    "Did a full 180, crazy, thinking 'bout the way I was.",
+    "Billie Jean is not my lover.",
+    "Because I'm happy! Clap along if you feel like a room without a roof.",
+    "Don't stop me now, I'm having such a good time, I'm having a ball!",
+    "Somebody once told me the world is gonna roll me, I ain't the sharpest tool in the shed.",
+    "Take on me, take me on, I'll be gone in a day or two.",
+    "We're up all night to get lucky.",
 )
 BOT_CHAT_ALIASES = ('brad', 'bradlumberjack', 'bradlumberjackv1', 'lumberjack', 'bot')
 
@@ -1136,7 +1146,7 @@ class BotContext:
         self.after_return_hide = False
         self.last_messagestr = ''
         self.last_game_info = ''
-        self.recent_jibberish = []
+        self.recent_chat_replies = []
         self.planted_saplings = []       # (x, y, z, planted_at) recent placements
         self.tree_count = 0
         self.logs_chopped = 0
@@ -1269,15 +1279,15 @@ def message_addresses_bot(message, names):
     return False
 
 
-def pick_jibberish(ctx):
-    recent = getattr(ctx, 'recent_jibberish', [])
-    recent_set = set(recent[-4:])
-    pool = [reply for reply in JIBBERISH_REPLIES if reply not in recent_set]
+def pick_pop_lyric(ctx):
+    recent = getattr(ctx, 'recent_chat_replies', [])
+    recent_set = set(recent[-8:])
+    pool = [reply for reply in POP_LYRIC_REPLIES if reply not in recent_set]
     if not pool:
-        pool = list(JIBBERISH_REPLIES)
+        pool = list(POP_LYRIC_REPLIES)
     reply = random.choice(pool)
     recent.append(reply)
-    ctx.recent_jibberish = recent[-4:]
+    ctx.recent_chat_replies = recent[-8:]
     return reply
 
 
@@ -1291,10 +1301,10 @@ def maybe_respond_to_chat(ctx, username, message, whisper=False):
         return False
     if not whisper and not message_addresses_bot(text, names):
         return False
-    reply = pick_jibberish(ctx)
+    reply = pick_pop_lyric(ctx)
     ctx.logger.log(
         f'[chat] addressed by {sender or "?"}{" (whisper)" if whisper else ""}: '
-        f'{text[:160]!r} -> jibberish reply {reply!r}'
+        f'{text[:160]!r} -> pop lyric reply {reply!r}'
     )
     bot_chat(ctx, reply)
     return True
