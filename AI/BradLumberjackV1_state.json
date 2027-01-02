@@ -5,9 +5,13 @@
       63.0,
       11609.5
     ],
-    "bed_pos": null,
+    "bed_pos": [
+      10428,
+      63,
+      11609
+    ],
     "chest_pos": null,
     "spawn_confirmed": true,
-    "updated_at": "2026-12-29T22:20:22.183301"
+    "updated_at": "2027-01-01T22:12:48.270160"
   }
 }

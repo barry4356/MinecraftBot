@@ -10,7 +10,7 @@ stores its haul in the nearest chest, and sleeps through the night.
   - Chats a greeting after the first login/spawn and again when leaving bed in the morning.
   - Responds to chat when addressed by name/alias or whispered to, quoting random pop
     song lyrics from various artists.
-  - Picks surface-only targets within 200 blocks of spawn/bed, avoiding water and tunnels.
+  - Picks surface-only targets within 50 blocks of spawn/bed, avoiding water and tunnels.
   - Uses `mineflayer-pathfinder` with digging, pillaring, and parkour disabled, while
     letting the pathfinder handle wooden doors directly (`canOpenDoors` plus wooden door
     IDs in its `openable` set, so it opens them through its own `useOne` interactions).

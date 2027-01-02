@@ -39,8 +39,8 @@ STATE_PATH = os.path.join(BASE_DIR, 'BradLumberjackV1_state.json')
 # ---------------------------------------------------------------------------
 # Tunables
 # ---------------------------------------------------------------------------
-HOME_LIMIT = 198.0             # hard stay-within radius from bed/spawn
-WANDER_RADIUS = 170.0          # target radius for daytime wandering
+HOME_LIMIT = 50.0              # hard stay-within radius from bed/spawn
+WANDER_RADIUS = 44.0           # target radius for daytime wandering
 MIN_TARGET_DISTANCE = 8.0
 ARRIVE_DISTANCE = 2.5
 MAX_TARGET_AGE = 22.0
@@ -3177,10 +3177,10 @@ def choose_wander_target(ctx):
             # Mostly wander locally from the current position to keep routes
             # short and avoid crossing the whole home radius repeatedly.
             angle = random.uniform(0, 2 * math.pi)
-            radius = random.uniform(MIN_TARGET_DISTANCE, 55.0)
+            radius = random.uniform(MIN_TARGET_DISTANCE, min(55.0, WANDER_RADIUS))
             x = px + math.cos(angle) * radius
             z = pz + math.sin(angle) * radius
-        if dist2d(x, z, px, pz) > 75.0:
+        if dist2d(x, z, px, pz) > min(75.0, HOME_LIMIT - 4.0):
             continue
         if not within_home(ctx, x, z, HOME_LIMIT - 4.0):
             continue
